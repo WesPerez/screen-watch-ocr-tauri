@@ -14,6 +14,8 @@ use tauri::{
     AppHandle, Manager, Runtime, Window, WindowEvent,
 };
 
+use crate::window_layout;
+
 pub const TRAY_ID: &str = "screen-watch-ocr-tauri-main";
 pub const TRAY_MENU_SHOW_ID: &str = "screen-watch-ocr-tauri-show";
 pub const TRAY_MENU_EXIT_ID: &str = "screen-watch-ocr-tauri-exit";
@@ -149,7 +151,10 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent, state: &TrayLif
 pub fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
     match menu_action_for_id(event.id().as_ref()) {
         Some(TrayMenuAction::ShowMainWindow) => show_main_window(app),
-        Some(TrayMenuAction::Exit) => app.exit(0),
+        Some(TrayMenuAction::Exit) => {
+            window_layout::flush(app);
+            app.exit(0);
+        }
         None => {}
     }
 }

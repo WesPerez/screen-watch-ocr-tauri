@@ -562,9 +562,23 @@ function Assert-TauriBuildScriptContract {
     Assert-TextContains "Tauri build script executable bytes" $buildScriptSource 'executableBytes: exe.size'
     Assert-TextContains "Tauri build script build flavor env metadata" $buildScriptSource "buildFlavorEnv: `"$buildFlavorEnv`""
     Assert-TextContains "Tauri build script compiled flavor env metadata" $buildScriptSource "compiledBuildFlavorEnv: `"$compiledBuildFlavorEnv`""
-    Assert-TextContains "Tauri build script flavor installer copy" $buildScriptSource '`_x64-${flavor}-setup.exe`'
-    Assert-TextContains "Tauri build script stale Python installer cleanup" $buildScriptSource 'Screen Watch OCR_\d+\.\d+\.\d+_x64'
-    Assert-TextContains "Tauri build script removes stale Python installer artifacts" $buildScriptSource 'rmSync(join(nsisDir, name))'
+    Assert-TextContains "Tauri build script structured Tauri config read" $buildScriptSource 'JSON.parse(readFileSync(join("src-tauri", "tauri.conf.json"), "utf8"))'
+    Assert-TextContains "Tauri build script product name" $buildScriptSource 'const productName = tauriConfig.productName;'
+    Assert-TextContains "Tauri build script version" $buildScriptSource 'const version = tauriConfig.version;'
+    Assert-TextContains "Tauri build script start timestamp" $buildScriptSource 'const buildStartedMs = Date.now();'
+    Assert-TextContains "Tauri build script exact installer path" $buildScriptSource 'const setupName = `${productName}_${version}_x64-setup.exe`;'
+    Assert-TextContains "Tauri build script exact flavor installer path" $buildScriptSource 'const flavorSetupName = `${productName}_${version}_x64-${flavor}-setup.exe`;'
+    Assert-TextContains "Tauri build script missing installer failure" $buildScriptSource 'Tauri build did not produce the expected NSIS installer'
+    Assert-TextContains "Tauri build script stale installer failure" $buildScriptSource 'setup.mtimeMs < buildStartedMs'
+    Assert-TextContains "Tauri build script flavor installer copy" $buildScriptSource 'copyFileSync(setupPath, join(nsisDir, flavorSetupName));'
+    if ($buildScriptSource.Contains('rmSync(')) {
+        throw "Tauri build script must not delete installers for other versions or flavors"
+    }
+    $installerCopyIndex = $buildScriptSource.IndexOf('copyFileSync(setupPath, join(nsisDir, flavorSetupName));')
+    $buildInfoWriteIndex = $buildScriptSource.IndexOf('writeFileSync(join("target", "release", "screen-watch-ocr-tauri.build-info.json")')
+    if ($installerCopyIndex -lt 0 -or $buildInfoWriteIndex -lt 0 -or $installerCopyIndex -gt $buildInfoWriteIndex) {
+        throw "Tauri build script must validate and copy the fresh NSIS installer before writing build-info"
+    }
 }
 
 function Assert-PackageScriptContract {

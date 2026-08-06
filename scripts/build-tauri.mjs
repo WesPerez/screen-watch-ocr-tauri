@@ -3,8 +3,6 @@ import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
-  readdirSync,
-  rmSync,
   statSync,
   readFileSync,
   writeFileSync,
@@ -12,10 +10,17 @@ import {
 import { join } from "node:path";
 
 const flavor = process.argv[2] === "full" ? "full" : "lite";
+const tauriConfig = JSON.parse(readFileSync(join("src-tauri", "tauri.conf.json"), "utf8"));
+const productName = tauriConfig.productName;
+const version = tauriConfig.version;
+if (!productName || !version) {
+  throw new Error("tauri.conf.json must define productName and version");
+}
 const args = ["tauri", "build"];
 if (flavor === "full") {
   args.push("--features", "ocr");
 }
+const buildStartedMs = Date.now();
 const result = spawnSync("npx", args, {
   stdio: "inherit",
   shell: process.platform === "win32",
@@ -40,28 +45,25 @@ if (result.status === 0) {
     buildFlavorEnv: "SCREENWATCH_BUILD_FLAVOR",
     compiledBuildFlavorEnv: "SCREENWATCH_COMPILED_BUILD_FLAVOR",
   };
+  const nsisDir = join("target", "release", "bundle", "nsis");
+  const setupName = `${productName}_${version}_x64-setup.exe`;
+  const setupPath = join(nsisDir, setupName);
+  if (!existsSync(setupPath)) {
+    throw new Error(`Tauri build did not produce the expected NSIS installer: ${setupPath}`);
+  }
+  const setup = statSync(setupPath);
+  if (setup.mtimeMs < buildStartedMs) {
+    throw new Error(`NSIS installer is stale and was not rebuilt: ${setupPath}`);
+  }
+  const flavorSetupName = `${productName}_${version}_x64-${flavor}-setup.exe`;
+  copyFileSync(setupPath, join(nsisDir, flavorSetupName));
+
   const buildInfoText = `${JSON.stringify(buildInfo, null, 2)}\n`;
   writeFileSync(join("target", "release", "screen-watch-ocr-tauri.build-info.json"), buildInfoText);
   writeFileSync(
     join("target", "release", `screen-watch-ocr-tauri.${flavor}.build-info.json`),
     buildInfoText,
   );
-
-  const nsisDir = join("target", "release", "bundle", "nsis");
-  if (existsSync(nsisDir)) {
-    for (const name of readdirSync(nsisDir)) {
-      if (/^Screen Watch OCR_\d+\.\d+\.\d+_x64(?:-(?:lite|full))?-setup\.exe$/.test(name)) {
-        rmSync(join(nsisDir, name));
-      }
-    }
-    const setupName = readdirSync(nsisDir).find(
-      (name) => name.endsWith("_x64-setup.exe") && !name.includes(`-${flavor}-setup.exe`),
-    );
-    if (setupName) {
-      const flavorSetupName = setupName.replace("_x64-setup.exe", `_x64-${flavor}-setup.exe`);
-      copyFileSync(join(nsisDir, setupName), join(nsisDir, flavorSetupName));
-    }
-  }
 }
 
 process.exit(result.status ?? 1);

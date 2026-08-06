@@ -51,11 +51,11 @@ Detailed real-workflow gates are tracked in [FUNCTIONAL_ACCEPTANCE.md](FUNCTIONA
   interactive Windows desktop to run the 16 ignored real monitor/capture/window/profile-session/DWM
   smoke gates. Use `-IncludeTemplateBenchmark` to run the ignored fixed
   large-frame flat and textured template benchmarks. Use `-IncludePackagedSmoke` to launch the
-  packaged exe and verify `--start-minimized`, close-to-tray hiding, and
-  single-instance wake restore behavior, plus startup migration from a
-  temporary legacy `app_data` fixture into `ScreenWatchOCR` and real-window
-  restoration of migrated `state.json` geometry. The default packaged smoke
-  wait is 18 seconds. Use
+  packaged exe and verify `--start-minimized`, close-to-tray hiding,
+  single-instance wake restore behavior, startup migration from a temporary
+  legacy `app_data` fixture into `ScreenWatchOCR`, versioned `state.json`
+  geometry migration, and two consecutive cold-restart geometry checks. The
+  default packaged smoke wait is 18 seconds. Use
   `-IncludePortablePackage` to verify a portable lite zip package
   and its required contents without relying on NSIS/WiX installer downloads.
   Use `-IncludeFullPortablePackage` to build and verify a full portable zip
@@ -148,20 +148,19 @@ Detailed real-workflow gates are tracked in [FUNCTIONAL_ACCEPTANCE.md](FUNCTIONA
   gates`, `rustCoreTests: 115 passed, 1 ignored`, `tauriTests: 79 passed, 16
   ignored`, `ocrFeatureTests: 23 passed`, `liteSizeGate: passed`, and
   `releaseBuildInfo: lite, sha256 recorded`.
-- `powershell -ExecutionPolicy Bypass -File scripts\verify-migration.ps1 -SkipPython -SkipFrontend -SkipRelease -IncludePackagedSmoke`:
-  passed against the current lite release executable. The packaged smoke staged
-  a temporary app root and isolated `LOCALAPPDATA`, verified legacy `app_data`
-  migration copied 5 files into `ScreenWatchOCR` without deleting the source,
-  verified `--start-minimized` kept the app running without a visible main
-  window, verified the restored packaged main window matched the migrated
-  `980x680+20+30` geometry through a DPI scale of `1.5`, posted `WM_CLOSE` and
-  verified close-to-tray hiding, launched a second instance on the isolated
-  single-instance port, verified the second instance exited with code `0`, and
-  verified the first instance became visible again. The script reported
-  `packagedSmokeVerified: True`, `packagedSmoke: ran`,
-  `cleanupStoppedProcess: True`, `cleanupStoppedCloseToTrayProcess: True`,
-  `cleanupStoppedSecondInstanceProcess: False`, `cleanupRemovedAppData: True`,
-  and `cleanupRemovedAppRoot: True`.
+- `powershell -ExecutionPolicy Bypass -File scripts\verify-migration.ps1 -SkipPython -SkipRelease -IncludePackagedSmoke`:
+  passed against lite SHA-256 `8BA5F93B...`. The packaged smoke staged a
+  temporary app root and isolated `LOCALAPPDATA`, copied 5 legacy files without
+  deleting the source, verified `--start-minimized`, restored legacy client
+  geometry `1180x740`, exercised close-to-tray and second-instance wake, resized
+  the client area to `1320x820+160+120`, and persisted
+  `logical_inner_physical_position_v2`. The first cold restart quantized the
+  client width once to `1321`; the second cold restart remained exactly
+  `1321x820+160+120`. Every smoke-owned root/WebView2 process and both temporary
+  directories were verified cleaned. The real deployed user state also
+  migrated from physical outer `2747x1835+446+101` to logical client
+  `1817x1186+446+101` at scale `1.5`, with that geometry string remaining
+  exactly stable across two cold restarts.
 - `powershell -ExecutionPolicy Bypass -File scripts\verify-migration.ps1 -SkipPython -SkipFrontend -SkipRelease -IncludeFullPortablePackage`:
   passed after building the full no-bundle release with the optional OCR feature
   and packaging it as
@@ -1401,8 +1400,10 @@ Detailed real-workflow gates are tracked in [FUNCTIONAL_ACCEPTANCE.md](FUNCTIONA
   existing shared files.
 - Profiles remain under `profiles/profile_N.json`.
 - Window layout remains under `state.json` `layout.geometry` using the Python
-  `WIDTHxHEIGHT+X+Y` geometry format, while preserving existing layout ratios
-  and unknown state fields.
+  `WIDTHxHEIGHT+X+Y` geometry format. `layout.geometry_mode` versions the
+  meaning: current v2 stores logical client width/height and physical outer
+  x/y, while legacy/unmarked and `physical_outer_v1` values are migrated once.
+  Existing layout ratios and unknown state fields remain preserved.
 - GUI screenshot retention remains under the Python-compatible global
   `state.json` `max_alerts`; profile saves clean stale Tauri-written
   `match.max_alerts` values instead of creating a per-profile retention
@@ -1597,10 +1598,11 @@ Detailed real-workflow gates are tracked in [FUNCTIONAL_ACCEPTANCE.md](FUNCTIONA
   remembered-window persistence precedence. Real screen profile scan and
   profile-monitoring desktop smoke gates now cover the backend workflow.
 - Tauri restores `state.json` `layout.geometry` on main-window setup and saves
-  updated visible main-window outer geometry on resize/move/scale changes,
-  preserving Python-compatible geometry strings, existing layout ratios, and
-  unknown state fields while ignoring minimized/hidden taskbar placeholder
-  geometry.
+  versioned placement with logical client size, physical outer position,
+  monitor, scale factor, and maximized state. It migrates physical-outer legacy
+  data once, waits for restore-event quiet before accepting live geometry,
+  preserves Python-compatible geometry strings, layout ratios, and unknown
+  fields, and ignores minimized/hidden taskbar placeholder geometry.
 - Profile one-shot scans and profile monitoring sessions record target
   `hit_count` values by stable target id only for cooldown-filtered alerted
   matches, matching the Python worker path that emits `target_hits` after
