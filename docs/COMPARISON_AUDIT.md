@@ -1,6 +1,6 @@
 # Python To Tauri Comparison Audit
 
-Last updated: 2026-07-07 23:03 +08:00
+Last updated: 2026-08-07 01:04 +08:00
 
 This is the current requirement-by-requirement audit for replacing
 `E:\Project\Common\screen-watch-ocr` with this Rust/Tauri implementation.
@@ -10,12 +10,15 @@ future.
 ## Current Deliverable
 
 - Single-file app: `release-single\ScreenWatchOCRTauri.exe`
-- Size: 3591168 bytes
-- SHA-256: `1D03E007175F987B95E2523C16E611F27CD71A86C10EED9AAB0AC24EA5D189FE`
+- Size: 5918720 bytes
+- SHA-256: `8BA5F93B638B9E50FB13F1C3361B9CCE691761578FF254FEB80EEB14913EE668`
 - Build flavor: lite, OCR models external
-- Functional source state: current UI/monitoring fix set, OCR-lite startup guard,
-  production-template exact-gray fast path, and longer isolated startup-shortcut
-  PowerShell timeout for slow WScript.Shell COM startup
+- NSIS installer: `target\release\bundle\nsis\Screen Watch OCR Tauri_0.1.0_x64-lite-setup.exe`
+- NSIS size: 1957574 bytes
+- NSIS SHA-256: `29E38BB5680F73E946A88BF3B6D2C97B024BD2158299724657302C18C6119669`
+- Functional source state: current UI/monitoring fix set plus versioned window
+  placement persistence, atomic shared-state writes, restore-event settling,
+  close/exit flushing, and hardened packaged restart smoke
 - Artifact identity note: `target\release\screen-watch-ocr-tauri.exe` may be
   refreshed by later verifier/build runs and is not treated as bit-for-bit
   proof for the delivered exe. Packaged/WebView evidence keys off the actual
@@ -109,7 +112,8 @@ Everything else is separated so old and new processes do not collide:
 | Beep behavior and throttling | Proven | audio tests, Tauri beep state tests, and migration `audioAlarmParityContract` covering Python `winsound.PlaySound(..., SND_MEMORY)`, Tauri `PlaySoundW`/`SND_MEMORY`, and one-shot/monitoring hit triggers | Actual speaker output is not recorded in smoke |
 | Resizable layout splitters | Proven | frontend layout tests for three-pane, stacked, and multi-pane control layouts; packaged WebView layout smoke drags the target/settings splitter, settings/preview splitter, target-list/log splitter, and control-panel group splitter with measured deltas and no horizontal overflow | Very narrow/mobile layouts are covered by responsive CSS and static tests, not exhaustive visual smoke |
 | Smaller image thumbnails | Proven | WebView clipboard smoke measured target thumbs 43x25 inside 48x52 cards and verified toolbar text is not clipped on the smoke viewport | None known |
-| Close hides to tray | Proven after hardening | close handler now prevents close before hiding, packaged smoke posts close after visible startup settles, and current packaged smoke loop passed 10/10 close-to-tray plus second-instance wake iterations | Very early synthetic close messages are now covered by a settled-startup smoke; broad manual close timing remains worth watching during real use |
+| Window geometry survives restart | Proven after v2 migration | state now stores logical client size with physical outer position under `logical_inner_physical_position_v2`, migrates legacy/physical-outer values once, selects and clamps to the saved monitor work area, ignores minimized/maximized transient geometry, waits for restore-event quiet, and serializes atomic writes. Current packaged smoke restored legacy `1180x740`, resized to `1320x820+160+120`, then observed `1321x820+160+120` on both cold restarts. The deployed user state also remained exactly `1817x1186+446+101` across two cold restarts | Additional monitor topologies and DPI combinations remain useful spot checks |
+| Close hides to tray | Proven after hardening | close handler captures the latest normal placement, prevents close, hides immediately, and flushes in a background worker; current packaged smoke verified close-to-tray plus second-instance wake and exact cleanup | Broad manual close timing remains worth watching during real use |
 | Final exe does not use the console subsystem | Proven | packaged smoke parses PE headers and requires WindowsGui subsystem 2 for `release-single\ScreenWatchOCRTauri.exe` and the staged smoke exe | None known for the final single exe |
 | Tray Show/Exit | Proven | tray-menu smoke using Tauri-owned native menu command IDs | Visual hover tooltip/icon recording not captured, backend icon/tooltip tests cover state |
 | Tray monitoring icon/tooltip state | Proven by backend tests | tray monitoring status contract and icon pixel tests | No visual tray hover screenshot in current evidence |
@@ -119,7 +123,7 @@ Everything else is separated so old and new processes do not collide:
 | Startup shortcut | Proven by isolated real-link test | startup path/status tests plus temp `.lnk` write/read/remove test | Creating/removing the user's actual Startup shortcut is intentionally not performed during smoke |
 | Lite package size | Proven | verifier lite size gate | Full OCR build remains larger but still far below Python baseline |
 | Single exe launch on arbitrary Windows PCs | Proven with boundary | final single exe smokes plus local WebView2 audit | Machines without WebView2 need the installer or WebView2 installed first; the tiny single exe intentionally does not bundle a browser engine |
-| Installer repeatability | Historical pass | manual evidence records lite/full installer smoke | Not rerun after the current UI/monitoring fix; current single-file exe smoke is fresh |
+| Installer repeatability | Fresh lite pass | current `npm run tauri:build:lite` produced a new NSIS installer, validated its exact product/version path and build timestamp before writing build-info, and copied the matching lite flavor artifact; packaged smoke passed against the same EXE hash | Full OCR installer was not rebuilt in this window-geometry-only release |
 | Portable package lite/full | Fresh lite and full pass | package verifier produced and content-verified fresh lite and full portable zips, including manifest/build-info/hash checks and no bundled OCR models | None known for package contents; final user deliverable remains the single exe |
 | Legacy Python CLI commands | Behavior covered, CLI interface not preserved | `list-monitors` maps to Tauri `list_monitors` and visible monitor selection; `once/watch` map to raw/profile scan and monitoring commands; screenshot capture maps to preview and screenshot-as-template workflows; `make-demo/self-test` map to generated smoke fixtures and Rust/frontend/OCR smoke tests | Users who automate `python -m screen_watch ...` terminal commands should keep the Python CLI or request a separate CLI deliverable; the current Tauri deliverable is a single Windows GUI exe |
 

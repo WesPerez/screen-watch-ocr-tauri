@@ -42,6 +42,8 @@ public static class ScreenWatchWindowProbe
         public int Bottom;
         public int Width;
         public int Height;
+        public int ClientWidth;
+        public int ClientHeight;
         public string Summary;
     }
 
@@ -64,9 +66,25 @@ public static class ScreenWatchWindowProbe
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 
     [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(
+        IntPtr hWnd,
+        IntPtr hWndInsertAfter,
+        int x,
+        int y,
+        int cx,
+        int cy,
+        UInt32 flags
+    );
+
+    [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr hWnd, UInt32 msg, IntPtr wParam, IntPtr lParam);
 
     private const UInt32 WM_CLOSE = 0x0010;
+    private const UInt32 SWP_NOZORDER = 0x0004;
+    private const UInt32 SWP_NOACTIVATE = 0x0010;
 
     public static string[] VisibleTopLevelWindowSummariesForProcess(int processId)
     {
@@ -130,6 +148,87 @@ public static class ScreenWatchWindowProbe
         return CloseFirstVisibleWindowForProcess(processId, expectedTitle, false);
     }
 
+    public static bool SetFirstVisibleMainWindowClientGeometryForProcess(
+        int processId,
+        string expectedTitle,
+        int left,
+        int top,
+        int clientWidth,
+        int clientHeight
+    )
+    {
+        if (SetFirstVisibleWindowClientGeometryForProcess(
+            processId,
+            expectedTitle,
+            left,
+            top,
+            clientWidth,
+            clientHeight,
+            true
+        ))
+        {
+            return true;
+        }
+        return SetFirstVisibleWindowClientGeometryForProcess(
+            processId,
+            expectedTitle,
+            left,
+            top,
+            clientWidth,
+            clientHeight,
+            false
+        );
+    }
+
+    private static bool SetFirstVisibleWindowClientGeometryForProcess(
+        int processId,
+        string expectedTitle,
+        int left,
+        int top,
+        int clientWidth,
+        int clientHeight,
+        bool exactTitleOnly
+    )
+    {
+        bool updated = false;
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+        {
+            if (updated)
+            {
+                return false;
+            }
+
+            uint ownerPid;
+            GetWindowThreadProcessId(hWnd, out ownerPid);
+            bool matches = exactTitleOnly
+                ? WindowTitle(hWnd) == expectedTitle
+                : IsMainWindow(hWnd, expectedTitle);
+            if (ownerPid == processId && IsWindowVisible(hWnd) && matches)
+            {
+                RECT outerRect;
+                RECT clientRect;
+                if (!GetWindowRect(hWnd, out outerRect) || !GetClientRect(hWnd, out clientRect))
+                {
+                    return true;
+                }
+                int frameWidth = (outerRect.Right - outerRect.Left) - (clientRect.Right - clientRect.Left);
+                int frameHeight = (outerRect.Bottom - outerRect.Top) - (clientRect.Bottom - clientRect.Top);
+                updated = SetWindowPos(
+                    hWnd,
+                    IntPtr.Zero,
+                    left,
+                    top,
+                    clientWidth + frameWidth,
+                    clientHeight + frameHeight,
+                    SWP_NOZORDER | SWP_NOACTIVATE
+                );
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return updated;
+    }
+
     private static bool CloseFirstVisibleWindowForProcess(int processId, string expectedTitle, bool exactTitleOnly)
     {
         bool posted = false;
@@ -163,7 +262,9 @@ public static class ScreenWatchWindowProbe
     private static WindowInfo WindowInfoFor(IntPtr hWnd)
     {
         RECT rect;
+        RECT clientRect;
         GetWindowRect(hWnd, out rect);
+        GetClientRect(hWnd, out clientRect);
         string className = WindowClassName(hWnd);
         string title = WindowTitle(hWnd);
         WindowInfo info = new WindowInfo();
@@ -176,15 +277,19 @@ public static class ScreenWatchWindowProbe
         info.Bottom = rect.Bottom;
         info.Width = rect.Right - rect.Left;
         info.Height = rect.Bottom - rect.Top;
+        info.ClientWidth = clientRect.Right - clientRect.Left;
+        info.ClientHeight = clientRect.Bottom - clientRect.Top;
         info.Summary = String.Format(
-            "0x{0:x} class='{1}' title='{2}' rect={3},{4},{5},{6}",
+            "0x{0:x} class='{1}' title='{2}' rect={3},{4},{5},{6} client={7}x{8}",
             info.Hwnd,
             className,
             title,
             rect.Left,
             rect.Top,
             rect.Right,
-            rect.Bottom
+            rect.Bottom,
+            info.ClientWidth,
+            info.ClientHeight
         );
         return info;
     }
@@ -286,7 +391,7 @@ function Initialize-LegacyAppDataFixture {
         -Value "legacy-template"
     Write-SmokeTextFile `
         -Path (Join-Path $legacyDir "state.json") `
-        -Value '{"last_profile":1,"layout":{"geometry":"980x680+20+30"},"legacySmokeState":true}'
+        -Value '{"last_profile":1,"layout":{"geometry":"1180x740+80+70"},"legacySmokeState":true}'
     Write-SmokeTextFile `
         -Path (Join-Path $legacyDir "alerts.jsonl") `
         -Value '{"legacySmokeAlert":true}'
@@ -357,33 +462,37 @@ function Get-VisibleMainWindowInfos {
 function Assert-MainWindowRestoredLegacyGeometry {
     param(
         [object]$WindowInfo,
-        [int]$ExpectedLeft = 20,
-        [int]$ExpectedTop = 30,
-        [int]$ExpectedWidth = 980,
-        [int]$ExpectedHeight = 680,
-        [int]$PositionTolerance = 32,
-        [int]$SizeTolerance = 96
+        [int]$ExpectedLeft = 80,
+        [int]$ExpectedTop = 70,
+        [int]$ExpectedClientWidth = 1180,
+        [int]$ExpectedClientHeight = 740,
+        [int]$PositionTolerance = 12,
+        [int]$ClientSizeTolerance = 3
     )
 
     if (-not $WindowInfo) {
         throw "legacy geometry restore could not inspect the main window"
     }
 
+    $clientWidthDelta = [Math]::Abs([int]$WindowInfo.ClientWidth - $ExpectedClientWidth)
+    $clientHeightDelta = [Math]::Abs([int]$WindowInfo.ClientHeight - $ExpectedClientHeight)
+    if ($clientWidthDelta -gt $ClientSizeTolerance -or $clientHeightDelta -gt $ClientSizeTolerance) {
+        throw (
+            "legacy geometry client-area mismatch: expected " +
+            "${ExpectedClientWidth}x${ExpectedClientHeight} within ${ClientSizeTolerance}px, got " +
+            "$($WindowInfo.ClientWidth)x$($WindowInfo.ClientHeight) from $($WindowInfo.Summary)"
+        )
+    }
+
     $scales = @(1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0)
     foreach ($scale in $scales) {
         $scaledLeft = [Math]::Round($ExpectedLeft / $scale)
         $scaledTop = [Math]::Round($ExpectedTop / $scale)
-        $scaledWidth = [Math]::Round($ExpectedWidth / $scale)
-        $scaledHeight = [Math]::Round($ExpectedHeight / $scale)
         $leftDelta = [Math]::Abs([int]$WindowInfo.Left - $scaledLeft)
         $topDelta = [Math]::Abs([int]$WindowInfo.Top - $scaledTop)
-        $widthDelta = [Math]::Abs([int]$WindowInfo.Width - $scaledWidth)
-        $heightDelta = [Math]::Abs([int]$WindowInfo.Height - $scaledHeight)
         if (
             $leftDelta -le $PositionTolerance -and
-            $topDelta -le $PositionTolerance -and
-            $widthDelta -le $SizeTolerance -and
-            $heightDelta -le $SizeTolerance
+            $topDelta -le $PositionTolerance
         ) {
             return $scale
         }
@@ -391,11 +500,78 @@ function Assert-MainWindowRestoredLegacyGeometry {
 
     throw (
         "legacy geometry restore mismatch: expected about " +
-        "${ExpectedWidth}x${ExpectedHeight}+${ExpectedLeft}+${ExpectedTop} " +
+        "${ExpectedClientWidth}x${ExpectedClientHeight}+${ExpectedLeft}+${ExpectedTop} " +
         "or a DPI-virtualized equivalent, got " +
-        "$($WindowInfo.Width)x$($WindowInfo.Height)+$($WindowInfo.Left)+$($WindowInfo.Top) " +
+        "$($WindowInfo.ClientWidth)x$($WindowInfo.ClientHeight)+$($WindowInfo.Left)+$($WindowInfo.Top) " +
         "from $($WindowInfo.Summary)"
     )
+}
+
+function Test-WindowInfoMatchesClientGeometry {
+    param(
+        [object]$WindowInfo,
+        [int]$ExpectedLeft,
+        [int]$ExpectedTop,
+        [int]$ExpectedClientWidth,
+        [int]$ExpectedClientHeight,
+        [int]$Tolerance = 3
+    )
+
+    return $WindowInfo -and
+        [Math]::Abs([int]$WindowInfo.Left - $ExpectedLeft) -le $Tolerance -and
+        [Math]::Abs([int]$WindowInfo.Top - $ExpectedTop) -le $Tolerance -and
+        [Math]::Abs([int]$WindowInfo.ClientWidth - $ExpectedClientWidth) -le $Tolerance -and
+        [Math]::Abs([int]$WindowInfo.ClientHeight - $ExpectedClientHeight) -le $Tolerance
+}
+
+function Assert-WindowGeometryStable {
+    param(
+        [object]$BeforeRestart,
+        [object]$AfterRestart,
+        [int]$Tolerance = 3
+    )
+
+    if (-not (Test-WindowInfoMatchesClientGeometry `
+        -WindowInfo $AfterRestart `
+        -ExpectedLeft $BeforeRestart.Left `
+        -ExpectedTop $BeforeRestart.Top `
+        -ExpectedClientWidth $BeforeRestart.ClientWidth `
+        -ExpectedClientHeight $BeforeRestart.ClientHeight `
+        -Tolerance $Tolerance)) {
+        throw "window geometry changed across restart: before $($BeforeRestart.Summary); after $($AfterRestart.Summary)"
+    }
+}
+
+function Assert-SavedWindowLayoutV2 {
+    param(
+        [string]$StatePath,
+        [object]$WindowInfo,
+        [int]$Tolerance = 3
+    )
+
+    $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+    if ($state.layout.geometry_mode -ne "logical_inner_physical_position_v2") {
+        throw "saved window layout did not migrate to logical_inner_physical_position_v2"
+    }
+    $match = [regex]::Match(
+        [string]$state.layout.geometry,
+        '^(?<width>\d+)x(?<height>\d+)[+-]\d+[+-]\d+$'
+    )
+    if (-not $match.Success) {
+        throw "saved window geometry has an invalid shape: $($state.layout.geometry)"
+    }
+    $storedWidth = [int]$match.Groups["width"].Value
+    $storedHeight = [int]$match.Groups["height"].Value
+    if (
+        [Math]::Abs($storedWidth - [int]$WindowInfo.ClientWidth) -gt $Tolerance -or
+        [Math]::Abs($storedHeight - [int]$WindowInfo.ClientHeight) -gt $Tolerance
+    ) {
+        throw (
+            "saved logical client size does not match the observed client area: " +
+            "$storedWidth x $storedHeight vs $($WindowInfo.ClientWidth) x $($WindowInfo.ClientHeight)"
+        )
+    }
+    return $state.layout
 }
 
 function Wait-ForSmokeCondition {
@@ -405,11 +581,19 @@ function Wait-ForSmokeCondition {
         [int]$TimeoutSeconds = 6
     )
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $lastConditionError = $null
     while ((Get-Date) -lt $deadline) {
-        if (& $Condition) {
-            return
+        try {
+            if (& $Condition) {
+                return
+            }
+        } catch {
+            $lastConditionError = $_.Exception.Message
         }
         Start-Sleep -Milliseconds 100
+    }
+    if ($lastConditionError) {
+        throw "Timed out waiting for $Description; last error: $lastConditionError"
     }
     throw "Timed out waiting for $Description"
 }
@@ -429,6 +613,52 @@ function Wait-ForProcessExit {
     }
 }
 
+function Get-SmokeProcessTreeHandles {
+    param([Diagnostics.Process]$RootProcess)
+
+    $rows = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, CreationDate)
+    $treeIds = [Collections.Generic.HashSet[uint32]]::new()
+    $null = $treeIds.Add([uint32]$RootProcess.Id)
+    do {
+        $added = $false
+        foreach ($row in $rows) {
+            if ($treeIds.Contains([uint32]$row.ParentProcessId) -and $treeIds.Add([uint32]$row.ProcessId)) {
+                $added = $true
+            }
+        }
+    } while ($added)
+
+    $handles = @()
+    foreach ($row in $rows) {
+        $child = $null
+        if ([uint32]$row.ProcessId -eq [uint32]$RootProcess.Id -or -not $treeIds.Contains([uint32]$row.ProcessId)) {
+            continue
+        }
+        try {
+            $child = [Diagnostics.Process]::GetProcessById([int]$row.ProcessId)
+            $null = $child.Handle
+            $child.Refresh()
+            if ($child.HasExited) {
+                $child.Dispose()
+                continue
+            }
+            if ($row.CreationDate) {
+                $startDelta = [Math]::Abs(($child.StartTime - [datetime]$row.CreationDate).TotalSeconds)
+                if ($startDelta -gt 2) {
+                    $child.Dispose()
+                    continue
+                }
+            }
+            $handles += $child
+        } catch {
+            if ($child) {
+                $child.Dispose()
+            }
+        }
+    }
+    return $handles
+}
+
 function Stop-SmokeProcess {
     param([Diagnostics.Process]$Process)
     if (-not $Process) {
@@ -438,9 +668,77 @@ function Stop-SmokeProcess {
     if ($Process.HasExited) {
         return $false
     }
-    & taskkill.exe /PID $Process.Id /T /F | Out-Null
-    $Process.WaitForExit(5000) | Out-Null
+    # Open handles bind cleanup to the processes this smoke started, even if
+    # taskkill races with a WebView2 child that is already exiting.
+    $null = $Process.Handle
+    $descendants = @(Get-SmokeProcessTreeHandles -RootProcess $Process)
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $taskkillOutput = (& taskkill.exe /PID $Process.Id /T /F 2>&1 | Out-String).Trim()
+        $taskkillExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+
+    if (-not $Process.WaitForExit(5000)) {
+        $Process.Kill()
+        if (-not $Process.WaitForExit(5000)) {
+            throw "smoke process $($Process.Id) did not exit after taskkill and Kill()"
+        }
+    }
+    $remaining = @()
+    foreach ($child in $descendants) {
+        try {
+            $child.Refresh()
+            if (-not $child.HasExited) {
+                $child.Kill()
+                if (-not $child.WaitForExit(5000)) {
+                    $remaining += $child.Id
+                }
+            }
+        } catch {
+            $remaining += $child.Id
+        } finally {
+            $child.Dispose()
+        }
+    }
+    $Process.Refresh()
+    if (-not $Process.HasExited) {
+        throw "smoke process $($Process.Id) is still running after cleanup"
+    }
+    if ($remaining.Count -gt 0) {
+        throw "smoke child processes are still running after cleanup: $($remaining -join ', ')"
+    }
+    if ($taskkillExitCode -ne 0 -and $taskkillOutput) {
+        Write-Verbose "taskkill reported a transient process-tree race: $taskkillOutput"
+    }
     return $true
+}
+
+function Remove-SmokeDirectory {
+    param(
+        [string]$Path,
+        [int]$Attempts = 10,
+        [int]$RetryDelayMilliseconds = 100
+    )
+
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try {
+            if (Test-Path -LiteralPath $Path) {
+                Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+            }
+            if (-not (Test-Path -LiteralPath $Path)) {
+                return $true
+            }
+        } catch {
+            if ($attempt -eq $Attempts) {
+                throw
+            }
+        }
+        Start-Sleep -Milliseconds $RetryDelayMilliseconds
+    }
+    throw "smoke directory still exists after $Attempts attempts: $Path"
 }
 
 function Get-PeSubsystem {
@@ -506,15 +804,22 @@ $smokeLocalAppData = Join-Path ([IO.Path]::GetTempPath()) "screen-watch-ocr-taur
 $sharedDataDir = Join-Path $smokeLocalAppData "ScreenWatchOCR"
 $startMinimizedPort = New-FreeLoopbackPort
 $closeToTrayPort = New-FreeLoopbackPort
+$geometryRestartPort = New-FreeLoopbackPort
+$secondGeometryRestartPort = New-FreeLoopbackPort
 $process = $null
 $closeProcess = $null
 $secondInstanceProcess = $null
+$restartProcess = $null
+$secondRestartProcess = $null
 $stoppedProcess = $false
 $stoppedCloseProcess = $false
 $stoppedSecondInstanceProcess = $false
+$stoppedRestartProcess = $false
+$stoppedSecondRestartProcess = $false
 $removedAppData = $false
 $removedAppRoot = $false
 $fixture = $null
+$primaryFailure = $null
 
 New-Item -ItemType Directory -Path $smokeLocalAppData | Out-Null
 try {
@@ -605,8 +910,88 @@ try {
     } $StartupWaitSeconds
     $afterWakeMainWindows = Get-VisibleMainWindows $closeProcess
 
+    $targetLeft = 160
+    $targetTop = 120
+    $targetClientWidth = 1320
+    $targetClientHeight = 820
+    if (-not [ScreenWatchWindowProbe]::SetFirstVisibleMainWindowClientGeometryForProcess(
+        $closeProcess.Id,
+        "Screen Watch OCR Tauri",
+        $targetLeft,
+        $targetTop,
+        $targetClientWidth,
+        $targetClientHeight
+    )) {
+        throw "could not set the packaged app client geometry for restart persistence"
+    }
+    Wait-ForSmokeCondition "client geometry update before restart" {
+        Assert-ProcessRunning $closeProcess "geometry update"
+        $infos = Get-VisibleMainWindowInfos $closeProcess
+        $infos.Count -eq 1 -and (Test-WindowInfoMatchesClientGeometry `
+            -WindowInfo $infos[0] `
+            -ExpectedLeft $targetLeft `
+            -ExpectedTop $targetTop `
+            -ExpectedClientWidth $targetClientWidth `
+            -ExpectedClientHeight $targetClientHeight)
+    } $StartupWaitSeconds
+    $beforeRestartInfo = (Get-VisibleMainWindowInfos $closeProcess)[0]
+
+    if (-not [ScreenWatchWindowProbe]::CloseFirstVisibleMainWindowForProcess($closeProcess.Id, "Screen Watch OCR Tauri")) {
+        throw "could not close the resized packaged app before restart"
+    }
+    Wait-ForSmokeCondition "geometry-save close-to-tray hiding" {
+        Assert-ProcessRunning $closeProcess "geometry-save close-to-tray"
+        (Get-VisibleMainWindows $closeProcess).Count -eq 0
+    } $StartupWaitSeconds
+    Wait-ForSmokeCondition "geometry-save state persistence" {
+        Assert-SavedWindowLayoutV2 `
+            -StatePath (Join-Path $sharedDataDir "state.json") `
+            -WindowInfo $beforeRestartInfo | Out-Null
+        $true
+    } $StartupWaitSeconds
+    $savedLayout = Assert-SavedWindowLayoutV2 `
+        -StatePath (Join-Path $sharedDataDir "state.json") `
+        -WindowInfo $beforeRestartInfo
+
+    $stoppedCloseProcess = Stop-SmokeProcess $closeProcess
+    $closeProcess = $null
+    $restartProcess = Start-SmokeProcess `
+        -ExePath $fixture.ExePath `
+        -LocalAppData $smokeLocalAppData `
+        -InstancePort $geometryRestartPort
+    Wait-ForSmokeCondition "geometry restart main window visibility" {
+        Assert-ProcessRunning $restartProcess "geometry restart"
+        (Get-VisibleMainWindowInfos $restartProcess).Count -eq 1
+    } $StartupWaitSeconds
+    $afterRestartInfo = (Get-VisibleMainWindowInfos $restartProcess)[0]
+    Assert-WindowGeometryStable -BeforeRestart $beforeRestartInfo -AfterRestart $afterRestartInfo
+
+    if (-not [ScreenWatchWindowProbe]::CloseFirstVisibleMainWindowForProcess($restartProcess.Id, "Screen Watch OCR Tauri")) {
+        throw "could not close the first geometry restart before the stability restart"
+    }
+    Wait-ForSmokeCondition "first geometry restart close-to-tray hiding" {
+        Assert-ProcessRunning $restartProcess "first geometry restart close-to-tray"
+        (Get-VisibleMainWindows $restartProcess).Count -eq 0
+    } $StartupWaitSeconds
+    $stoppedRestartProcess = Stop-SmokeProcess $restartProcess
+    $restartProcess = $null
+
+    $secondRestartProcess = Start-SmokeProcess `
+        -ExePath $fixture.ExePath `
+        -LocalAppData $smokeLocalAppData `
+        -InstancePort $secondGeometryRestartPort
+    Wait-ForSmokeCondition "second geometry restart main window visibility" {
+        Assert-ProcessRunning $secondRestartProcess "second geometry restart"
+        (Get-VisibleMainWindowInfos $secondRestartProcess).Count -eq 1
+    } $StartupWaitSeconds
+    $afterSecondRestartInfo = (Get-VisibleMainWindowInfos $secondRestartProcess)[0]
+    Assert-WindowGeometryStable `
+        -BeforeRestart $afterRestartInfo `
+        -AfterRestart $afterSecondRestartInfo `
+        -Tolerance 1
+
     Write-Host "closeToTrayInitialVisibleMainWindows: $($initialMainWindows.Count)"
-    Write-Host "legacyGeometryMainWindowRect: $($initialMainWindowInfos[0].Width)x$($initialMainWindowInfos[0].Height)+$($initialMainWindowInfos[0].Left)+$($initialMainWindowInfos[0].Top)"
+    Write-Host "legacyGeometryMainWindowRect: $($initialMainWindowInfos[0].Width)x$($initialMainWindowInfos[0].Height)+$($initialMainWindowInfos[0].Left)+$($initialMainWindowInfos[0].Top) client=$($initialMainWindowInfos[0].ClientWidth)x$($initialMainWindowInfos[0].ClientHeight)"
     Write-Host "legacyGeometryProbeScale: $legacyGeometryScale"
     Write-Host "legacyGeometryRestoreSmokeVerified: True"
     Write-Host "closeDelayMilliseconds: $CloseDelayMilliseconds"
@@ -616,23 +1001,72 @@ try {
     Write-Host "secondInstanceExitCode: $secondInstanceExitCode"
     Write-Host "secondInstanceExited: True"
     Write-Host "singleInstanceWakeVisibleMainWindows: $($afterWakeMainWindows.Count)"
+    Write-Host "savedGeometryMode: $($savedLayout.geometry_mode)"
+    Write-Host "savedGeometry: $($savedLayout.geometry)"
+    Write-Host "geometryBeforeRestart: $($beforeRestartInfo.Summary)"
+    Write-Host "geometryAfterRestart: $($afterRestartInfo.Summary)"
+    Write-Host "geometryAfterSecondRestart: $($afterSecondRestartInfo.Summary)"
+    Write-Host "isolatedGeometryRestartPort: $geometryRestartPort"
+    Write-Host "isolatedSecondGeometryRestartPort: $secondGeometryRestartPort"
+    Write-Host "windowGeometryRestartSmokeVerified: True"
     Write-Host "closeToTraySmokeVerified: True"
     Write-Host "packagedSmokeVerified: True"
+} catch {
+    $primaryFailure = $_
 } finally {
-    $stoppedProcess = $stoppedProcess -or (Stop-SmokeProcess $process)
-    $stoppedCloseProcess = $stoppedCloseProcess -or (Stop-SmokeProcess $closeProcess)
-    $stoppedSecondInstanceProcess = $stoppedSecondInstanceProcess -or (Stop-SmokeProcess $secondInstanceProcess)
-    if (Test-Path -LiteralPath $smokeLocalAppData) {
-        Remove-Item -LiteralPath $smokeLocalAppData -Recurse -Force
-        $removedAppData = $true
+    $cleanupFailures = @()
+    try {
+        $stoppedProcess = $stoppedProcess -or (Stop-SmokeProcess $process)
+    } catch {
+        $cleanupFailures += "start-minimized process: $($_.Exception.Message)"
     }
-    if (Test-Path -LiteralPath $smokeAppRoot) {
-        Remove-Item -LiteralPath $smokeAppRoot -Recurse -Force
-        $removedAppRoot = $true
+    try {
+        $stoppedCloseProcess = $stoppedCloseProcess -or (Stop-SmokeProcess $closeProcess)
+    } catch {
+        $cleanupFailures += "close-to-tray process: $($_.Exception.Message)"
+    }
+    try {
+        $stoppedSecondInstanceProcess = $stoppedSecondInstanceProcess -or (Stop-SmokeProcess $secondInstanceProcess)
+    } catch {
+        $cleanupFailures += "second-instance process: $($_.Exception.Message)"
+    }
+    try {
+        $stoppedRestartProcess = $stoppedRestartProcess -or (Stop-SmokeProcess $restartProcess)
+    } catch {
+        $cleanupFailures += "geometry-restart process: $($_.Exception.Message)"
+    }
+    try {
+        $stoppedSecondRestartProcess = $stoppedSecondRestartProcess -or (Stop-SmokeProcess $secondRestartProcess)
+    } catch {
+        $cleanupFailures += "second-geometry-restart process: $($_.Exception.Message)"
+    }
+    try {
+        $removedAppData = Remove-SmokeDirectory -Path $smokeLocalAppData
+    } catch {
+        $cleanupFailures += "local app data: $($_.Exception.Message)"
+    }
+    try {
+        $removedAppRoot = Remove-SmokeDirectory -Path $smokeAppRoot
+    } catch {
+        $cleanupFailures += "staged app root: $($_.Exception.Message)"
     }
     Write-Host "cleanupStoppedProcess: $stoppedProcess"
     Write-Host "cleanupStoppedCloseToTrayProcess: $stoppedCloseProcess"
     Write-Host "cleanupStoppedSecondInstanceProcess: $stoppedSecondInstanceProcess"
+    Write-Host "cleanupStoppedRestartProcess: $stoppedRestartProcess"
+    Write-Host "cleanupStoppedSecondRestartProcess: $stoppedSecondRestartProcess"
     Write-Host "cleanupRemovedAppData: $removedAppData"
     Write-Host "cleanupRemovedAppRoot: $removedAppRoot"
+    if ($cleanupFailures.Count -gt 0) {
+        if ($primaryFailure) {
+            throw (
+                "packaged smoke failed: $($primaryFailure.Exception.Message); " +
+                "cleanup also failed: $($cleanupFailures -join '; ')"
+            )
+        }
+        throw "packaged smoke cleanup failed: $($cleanupFailures -join '; ')"
+    }
+}
+if ($primaryFailure) {
+    throw $primaryFailure
 }

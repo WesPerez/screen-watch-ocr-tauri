@@ -8,17 +8,24 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{
     fs,
-    io::{self, BufWriter},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
+use tempfile::NamedTempFile;
 
 pub const PROFILE_COUNT: u32 = 5;
 pub const PROFILE_SOURCE_WORKERS: usize = 1;
 pub const PROFILE_TEMPLATE_WORKERS: usize = 4;
 pub const PROFILE_MIN_IDLE_SECONDS: f64 = 0.08;
+pub const WINDOW_GEOMETRY_MODE_LOGICAL_INNER_PHYSICAL_POSITION: &str =
+    "logical_inner_physical_position_v2";
+pub const WINDOW_GEOMETRY_MODE_PHYSICAL_OUTER: &str = "physical_outer_v1";
+
+static STATE_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +113,46 @@ impl WindowGeometry {
             if self.y < 0 { "" } else { "+" },
             self.y
         )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowGeometryMode {
+    Legacy,
+    LogicalInnerPhysicalPosition,
+    PhysicalOuter,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowPlacement {
+    pub geometry: WindowGeometry,
+    pub geometry_mode: WindowGeometryMode,
+    pub maximized: bool,
+    pub monitor: Option<String>,
+    pub scale_factor: Option<f64>,
+}
+
+impl WindowPlacement {
+    pub fn new(
+        geometry: WindowGeometry,
+        geometry_mode: WindowGeometryMode,
+        maximized: bool,
+        monitor: Option<String>,
+        scale_factor: Option<f64>,
+    ) -> io::Result<Self> {
+        if scale_factor.is_some_and(|scale| !scale.is_finite() || scale <= 0.0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "window scale factor must be finite and positive",
+            ));
+        }
+        Ok(Self {
+            geometry,
+            geometry_mode,
+            maximized,
+            monitor,
+            scale_factor,
+        })
     }
 }
 
@@ -395,6 +442,7 @@ pub fn read_profile_at(profile_path: impl AsRef<Path>) -> io::Result<ProfileRead
 }
 
 pub fn read_profile_state_at(data_dir: impl AsRef<Path>) -> io::Result<ProfileStateResult> {
+    let _guard = state_file_guard();
     let state = read_profile_data(state_path(data_dir))?;
     Ok(profile_state_result(state))
 }
@@ -409,6 +457,7 @@ pub fn save_last_profile_at(
             format!("profile_number must be between 1 and {PROFILE_COUNT}"),
         ));
     }
+    let _guard = state_file_guard();
     let path = state_path(data_dir);
     let mut state = read_profile_data(&path)?;
     let object = ensure_profile_object(&mut state)?;
@@ -430,6 +479,7 @@ pub fn save_max_alerts_at(
             "max_alerts must be >= 1",
         ));
     }
+    let _guard = state_file_guard();
     let path = state_path(data_dir);
     let mut state = read_profile_data(&path)?;
     let object = ensure_profile_object(&mut state)?;
@@ -472,7 +522,55 @@ pub fn parse_window_geometry(value: &str) -> io::Result<WindowGeometry> {
 }
 
 pub fn read_window_geometry_at(data_dir: impl AsRef<Path>) -> io::Result<Option<WindowGeometry>> {
+    let _guard = state_file_guard();
     let state = read_profile_data(state_path(data_dir))?;
+    window_geometry_from_state(&state)
+}
+
+pub fn read_window_placement_at(data_dir: impl AsRef<Path>) -> io::Result<Option<WindowPlacement>> {
+    let _guard = state_file_guard();
+    let state = read_profile_data(state_path(data_dir))?;
+    let Some(geometry) = window_geometry_from_state(&state)? else {
+        return Ok(None);
+    };
+    let layout = state
+        .as_object()
+        .and_then(|object| object.get("layout"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "layout is not an object"))?;
+    let geometry_mode = match layout.get("geometry_mode").and_then(Value::as_str) {
+        Some(WINDOW_GEOMETRY_MODE_LOGICAL_INNER_PHYSICAL_POSITION) => {
+            WindowGeometryMode::LogicalInnerPhysicalPosition
+        }
+        Some(WINDOW_GEOMETRY_MODE_PHYSICAL_OUTER) => WindowGeometryMode::PhysicalOuter,
+        _ => WindowGeometryMode::Legacy,
+    };
+    let scale_factor = match layout.get("geometry_scale_factor") {
+        Some(value) => Some(value.as_f64().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "geometry_scale_factor is not a number",
+            )
+        })?),
+        None => None,
+    };
+    WindowPlacement::new(
+        geometry,
+        geometry_mode,
+        layout
+            .get("maximized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        layout
+            .get("monitor")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        scale_factor,
+    )
+    .map(Some)
+}
+
+fn window_geometry_from_state(state: &Value) -> io::Result<Option<WindowGeometry>> {
     let Some(geometry) = state
         .as_object()
         .and_then(|object| object.get("layout"))
@@ -494,6 +592,7 @@ pub fn save_window_geometry_at(
     data_dir: impl AsRef<Path>,
     geometry: WindowGeometry,
 ) -> io::Result<ProfileStateResult> {
+    let _guard = state_file_guard();
     let path = state_path(data_dir);
     let mut state = read_profile_data(&path)?;
     let object = ensure_profile_object(&mut state)?;
@@ -510,6 +609,64 @@ pub fn save_window_geometry_at(
         "geometry".to_string(),
         Value::String(geometry.to_python_geometry()),
     );
+    write_profile_data(&path, &state)?;
+    Ok(profile_state_result(state))
+}
+
+pub fn save_window_placement_at(
+    data_dir: impl AsRef<Path>,
+    placement: &WindowPlacement,
+) -> io::Result<ProfileStateResult> {
+    if placement.geometry_mode != WindowGeometryMode::LogicalInnerPhysicalPosition {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "window placement must be normalized before saving",
+        ));
+    }
+    let _guard = state_file_guard();
+    let path = state_path(data_dir);
+    let mut state = read_profile_data(&path)?;
+    let object = ensure_profile_object(&mut state)?;
+    let layout = object
+        .entry("layout".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !layout.is_object() {
+        *layout = Value::Object(Map::new());
+    }
+    let layout_object = layout
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "layout is not an object"))?;
+    layout_object.insert(
+        "geometry".to_string(),
+        Value::String(placement.geometry.to_python_geometry()),
+    );
+    layout_object.insert(
+        "geometry_mode".to_string(),
+        Value::String(WINDOW_GEOMETRY_MODE_LOGICAL_INNER_PHYSICAL_POSITION.to_string()),
+    );
+    layout_object.insert("maximized".to_string(), Value::Bool(placement.maximized));
+    match placement.monitor.as_deref() {
+        Some(monitor) => {
+            layout_object.insert("monitor".to_string(), Value::String(monitor.to_string()));
+        }
+        None => {
+            layout_object.remove("monitor");
+        }
+    }
+    match placement.scale_factor {
+        Some(scale_factor) => {
+            let value = Number::from_f64(scale_factor).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "window scale factor is invalid",
+                )
+            })?;
+            layout_object.insert("geometry_scale_factor".to_string(), Value::Number(value));
+        }
+        None => {
+            layout_object.remove("geometry_scale_factor");
+        }
+    }
     write_profile_data(&path, &state)?;
     Ok(profile_state_result(state))
 }
@@ -1295,12 +1452,25 @@ fn ensure_profile_object(data: &mut Value) -> io::Result<&mut Map<String, Value>
 
 fn write_profile_data(profile_path: impl AsRef<Path>, data: &Value) -> io::Result<()> {
     let profile_path = profile_path.as_ref();
-    if let Some(parent) = profile_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = profile_path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     let serialized = serde_json::to_string_pretty(data)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    fs::write(profile_path, format!("{serialized}\n"))
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    temporary.write_all(format!("{serialized}\n").as_bytes())?;
+    temporary.flush()?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(profile_path)
+        .map(|_| ())
+        .map_err(|error| error.error)
+}
+
+fn state_file_guard() -> MutexGuard<'static, ()> {
+    STATE_FILE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn write_targets_to_profile(
@@ -1449,12 +1619,14 @@ mod tests {
         normalize_target_names, parse_window_geometry, profile_path,
         profile_template_targets_for_detection, profile_watch_config_at,
         profile_watch_config_from_targets, read_profile_at, read_profile_state_at,
-        read_profile_targets, read_window_geometry_at, record_profile_hits_at, record_target_hits,
-        remove_profile_target_at, reorder_profile_target_at, save_last_profile_at,
-        save_max_alerts_at, save_profile_sources_at, save_window_geometry_at, screenshots_dir,
-        set_profile_target_enabled_at, state_path, target_enabled, target_identity, template_name,
-        template_stamp, template_suffix, templates_dir, toggle_all_profile_targets_at, window_key,
-        write_rgb_png, ProfileWatchConfigOptions, WindowGeometry, PROFILE_COUNT,
+        read_profile_targets, read_window_geometry_at, read_window_placement_at,
+        record_profile_hits_at, record_target_hits, remove_profile_target_at,
+        reorder_profile_target_at, save_last_profile_at, save_max_alerts_at,
+        save_profile_sources_at, save_window_geometry_at, save_window_placement_at,
+        screenshots_dir, set_profile_target_enabled_at, state_path, target_enabled,
+        target_identity, template_name, template_stamp, template_suffix, templates_dir,
+        toggle_all_profile_targets_at, window_key, write_rgb_png, ProfileWatchConfigOptions,
+        WindowGeometry, WindowGeometryMode, WindowPlacement, PROFILE_COUNT,
         PROFILE_MIN_IDLE_SECONDS, PROFILE_SOURCE_WORKERS, PROFILE_TEMPLATE_WORKERS,
     };
     use crate::config::{
@@ -1464,6 +1636,8 @@ mod tests {
     use serde_json::{json, Map, Value};
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
     use std::time::Instant;
 
     #[test]
@@ -1665,6 +1839,147 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(state_path(&data)).unwrap()).unwrap();
         assert_eq!(stored["layout"]["geometry"], json!("980x680+0+0"));
         assert!(read_window_geometry_at(&data).unwrap().is_some());
+    }
+
+    #[test]
+    fn window_placement_round_trips_logical_size_monitor_scale_and_maximized_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            state_path(&data),
+            serde_json::to_string_pretty(&json!({
+                "last_profile": 3,
+                "layout": {
+                    "geometry": "980x680+20+30",
+                    "future_layout": true
+                },
+                "future": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let placement = WindowPlacement::new(
+            WindowGeometry::new(1440, 900, -1920, 40).unwrap(),
+            WindowGeometryMode::LogicalInnerPhysicalPosition,
+            true,
+            Some(r"\\.\DISPLAY2".to_string()),
+            Some(1.5),
+        )
+        .unwrap();
+        save_window_placement_at(&data, &placement).unwrap();
+
+        assert_eq!(read_window_placement_at(&data).unwrap(), Some(placement));
+        let stored: Value =
+            serde_json::from_str(&fs::read_to_string(state_path(&data)).unwrap()).unwrap();
+        assert_eq!(stored["layout"]["geometry"], "1440x900-1920+40");
+        assert_eq!(
+            stored["layout"]["geometry_mode"],
+            "logical_inner_physical_position_v2"
+        );
+        assert_eq!(stored["layout"]["maximized"], true);
+        assert_eq!(stored["layout"]["monitor"], r"\\.\DISPLAY2");
+        assert_eq!(stored["layout"]["geometry_scale_factor"], 1.5);
+        assert_eq!(stored["layout"]["future_layout"], true);
+        assert_eq!(stored["future"], true);
+    }
+
+    #[test]
+    fn unmarked_window_geometry_reads_as_legacy_placement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            state_path(&data),
+            serde_json::to_string_pretty(&json!({
+                "layout": {"geometry": "980x680+20+30"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let placement = read_window_placement_at(&data).unwrap().unwrap();
+        assert_eq!(
+            placement.geometry,
+            WindowGeometry::new(980, 680, 20, 30).unwrap()
+        );
+        assert_eq!(placement.geometry_mode, WindowGeometryMode::Legacy);
+        assert!(!placement.maximized);
+        assert_eq!(placement.monitor, None);
+        assert_eq!(placement.scale_factor, None);
+    }
+
+    #[test]
+    fn window_placement_save_rejects_unnormalized_geometry_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let placement = WindowPlacement::new(
+            WindowGeometry::new(1200, 720, 20, 30).unwrap(),
+            WindowGeometryMode::PhysicalOuter,
+            false,
+            None,
+            Some(1.5),
+        )
+        .unwrap();
+
+        let error = save_window_placement_at(tmp.path(), &placement).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!state_path(tmp.path()).exists());
+    }
+
+    #[test]
+    fn concurrent_state_updates_preserve_each_field_and_valid_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let barrier = Arc::new(Barrier::new(4));
+
+        let profile_data = data.clone();
+        let profile_barrier = Arc::clone(&barrier);
+        let profile_thread = thread::spawn(move || {
+            profile_barrier.wait();
+            for profile in 1..=5 {
+                save_last_profile_at(&profile_data, profile).unwrap();
+            }
+        });
+
+        let alerts_data = data.clone();
+        let alerts_barrier = Arc::clone(&barrier);
+        let alerts_thread = thread::spawn(move || {
+            alerts_barrier.wait();
+            for max_alerts in 1..=40 {
+                save_max_alerts_at(&alerts_data, max_alerts).unwrap();
+            }
+        });
+
+        let geometry_data = data.clone();
+        let geometry_barrier = Arc::clone(&barrier);
+        let geometry_thread = thread::spawn(move || {
+            geometry_barrier.wait();
+            for step in 0..40 {
+                save_window_geometry_at(
+                    &geometry_data,
+                    WindowGeometry::new(1200 + step, 720 + step, step as i32, -(step as i32))
+                        .unwrap(),
+                )
+                .unwrap();
+            }
+        });
+
+        barrier.wait();
+        profile_thread.join().unwrap();
+        alerts_thread.join().unwrap();
+        geometry_thread.join().unwrap();
+
+        let text = fs::read_to_string(state_path(&data)).unwrap();
+        let stored: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(stored["last_profile"], 5);
+        assert_eq!(stored["max_alerts"], 40);
+        assert_eq!(stored["layout"]["geometry"], "1239x759+39-39");
+        let entries: Vec<_> = fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("state.json")]);
     }
 
     #[test]

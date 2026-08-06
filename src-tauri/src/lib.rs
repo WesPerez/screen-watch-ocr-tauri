@@ -1481,6 +1481,7 @@ pub fn run() {
         .manage(AlarmBeepState::default())
         .manage(PreviewCacheState::default())
         .manage(DwmPreviewState::default())
+        .manage(window_layout::WindowLayoutState::default())
         .setup(move |app| {
             if let Ok(mut guard) = wake_target_for_setup.lock() {
                 *guard = Some(app.handle().clone());
@@ -1512,6 +1513,9 @@ pub fn run() {
             }
             window_layout::handle_window_event(window, event);
             tray::handle_window_event(window, event, &tray_state_for_window_event);
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                window_layout::flush_in_background(window.app_handle().clone());
+            }
         })
         .on_menu_event(tray::handle_menu_event)
         .on_tray_icon_event(tray::handle_tray_icon_event)
@@ -1564,9 +1568,14 @@ pub fn run() {
     if let Some(guard) = single_instance {
         builder = builder.manage(guard);
     }
-    builder
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+    let app = builder
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            window_layout::flush(app);
+        }
+    });
 }
 
 fn migrate_legacy_data_for_current_exe() {
