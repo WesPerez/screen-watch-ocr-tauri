@@ -47,18 +47,33 @@ impl AlertCooldown {
         now_seconds: f64,
         cooldown_seconds: f64,
     ) -> bool {
+        if self.is_allowed(region, target, now_seconds, cooldown_seconds) {
+            self.record(region, target, now_seconds);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn is_allowed(
+        &self,
+        region: &str,
+        target: &str,
+        now_seconds: f64,
+        cooldown_seconds: f64,
+    ) -> bool {
         let key = (region.to_string(), target.to_string());
         let last = self
             .last_seen
             .get(&key)
             .copied()
             .unwrap_or(f64::NEG_INFINITY);
-        if now_seconds - last >= cooldown_seconds {
-            self.last_seen.insert(key, now_seconds);
-            true
-        } else {
-            false
-        }
+        now_seconds - last >= cooldown_seconds
+    }
+
+    pub(crate) fn record(&mut self, region: &str, target: &str, now_seconds: f64) {
+        self.last_seen
+            .insert((region.to_string(), target.to_string()), now_seconds);
     }
 }
 

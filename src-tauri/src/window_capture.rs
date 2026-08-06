@@ -579,11 +579,36 @@ fn capture_window_print_platform(_hwnd: isize) -> Result<Option<RgbFrame>, Captu
 mod tests {
     use super::{
         black_fraction, capture_window_frame, capture_window_frame_with_sources,
-        capture_window_preview, choose_window_frame, crop_black_padding, mostly_black, window_rect,
-        WindowCaptureModeCache,
+        capture_window_preview, capture_window_print, capture_window_visible, choose_window_frame,
+        crop_black_padding, mostly_black, window_rect, WindowCaptureModeCache,
     };
     use screen_watch_core::detect::RgbFrame;
-    use std::cell::Cell;
+    use std::{cell::Cell, time::Instant};
+
+    #[test]
+    #[ignore = "diagnostic; requires SCREENWATCH_CAPTURE_HWND for a live desktop window"]
+    fn benchmark_live_window_capture_modes() {
+        let hwnd = std::env::var("SCREENWATCH_CAPTURE_HWND")
+            .expect("SCREENWATCH_CAPTURE_HWND is required")
+            .parse::<isize>()
+            .expect("SCREENWATCH_CAPTURE_HWND must be an integer");
+
+        let print_started = Instant::now();
+        let print = capture_window_print(hwnd).unwrap();
+        let print_elapsed = print_started.elapsed();
+        let visible_started = Instant::now();
+        let visible = capture_window_visible(hwnd).unwrap();
+        let visible_elapsed = visible_started.elapsed();
+
+        println!(
+            "windowCaptureBenchmark hwnd={hwnd} printMs={} printFrame={:?} visibleMs={} visibleFrame={:?}",
+            print_elapsed.as_millis(),
+            print.as_ref().map(|frame| (frame.width, frame.height)),
+            visible_elapsed.as_millis(),
+            visible.as_ref().map(|frame| (frame.width, frame.height)),
+        );
+        assert!(print.is_some() || visible.is_some());
+    }
 
     #[test]
     fn mostly_black_detects_blank_preview_like_python_baseline() {

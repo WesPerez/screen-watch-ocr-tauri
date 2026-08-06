@@ -26,6 +26,7 @@ pub struct ScanEngine {
     detector: PreparedDetector,
     data_dir: PathBuf,
     cooldown: AlertCooldown,
+    evidence_cooldown: AlertCooldown,
     ocr_backend: Box<dyn OcrBackend>,
 }
 
@@ -65,6 +66,7 @@ impl ScanEngine {
             detector,
             data_dir: data_dir.as_ref().to_path_buf(),
             cooldown: AlertCooldown::new(),
+            evidence_cooldown: AlertCooldown::new(),
             ocr_backend,
         })
     }
@@ -94,10 +96,19 @@ impl ScanEngine {
                 alerted_matches.push(item.clone());
             }
         }
-        let alert = if alerted_matches.is_empty() {
+        let evidence_cooldown_seconds = self.config.evidence_cooldown_seconds();
+        let should_write_evidence = alerted_matches.iter().any(|item| {
+            self.evidence_cooldown.is_allowed(
+                region,
+                &item.target_id,
+                now_seconds,
+                evidence_cooldown_seconds,
+            )
+        });
+        let alert = if !should_write_evidence {
             None
         } else {
-            Some(write_alert_evidence(
+            let alert = write_alert_evidence(
                 &self.data_dir,
                 &self.config.alarm,
                 region,
@@ -105,7 +116,12 @@ impl ScanEngine {
                 &alerted_matches,
                 time_text,
                 stamp,
-            )?)
+            )?;
+            for item in &alerted_matches {
+                self.evidence_cooldown
+                    .record(region, &item.target_id, now_seconds);
+            }
+            Some(alert)
         };
         Ok(ScanFrameResult {
             region: region.to_string(),
@@ -213,6 +229,110 @@ mod tests {
             .unwrap();
         assert_eq!(target_ids(&other_region.alerted_matches), vec!["left-id"]);
         assert_eq!(jsonl_events(tmp.path()).len(), 3);
+    }
+
+    #[test]
+    fn evidence_cooldown_limits_full_frame_writes_without_hiding_target_hits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = WatchConfig::from_json_str(
+            r#"{
+              "cooldown_seconds": 0,
+              "evidence_cooldown_seconds": 10,
+              "alarm": {"save_dir":"screenshots", "jsonl":"alerts.jsonl"},
+              "targets": [
+                {"kind":"pixel", "id":"left-id", "name":"left", "x":0, "y":0, "rgb":[255,0,0], "tolerance":0},
+                {"kind":"pixel", "id":"right-id", "name":"right", "x":2, "y":0, "rgb":[0,0,255], "tolerance":0}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let mut engine = ScanEngine::new(config, tmp.path(), tmp.path()).unwrap();
+        let frame = frame_with_pixels(&[(0, 0, [255, 0, 0]), (2, 0, [0, 0, 255])]);
+
+        let first = engine
+            .scan_region_frame("screen", &frame, 1.0, "t1", "first")
+            .unwrap();
+        let second = engine
+            .scan_region_frame("screen", &frame, 2.0, "t2", "second")
+            .unwrap();
+        let later = engine
+            .scan_region_frame("screen", &frame, 11.0, "t3", "later")
+            .unwrap();
+
+        assert_eq!(first.alerted_matches.len(), 2);
+        assert!(first.alert.is_some());
+        assert_eq!(second.alerted_matches.len(), 2);
+        assert!(second.alert.is_none());
+        assert_eq!(later.alerted_matches.len(), 2);
+        assert!(later.alert.is_some());
+        assert_eq!(jsonl_events(tmp.path()).len(), 2);
+    }
+
+    #[test]
+    fn evidence_cooldown_preserves_a_new_target_in_the_same_region() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = WatchConfig::from_json_str(
+            r#"{
+              "cooldown_seconds": 0,
+              "evidence_cooldown_seconds": 10,
+              "alarm": {"save_dir":"screenshots", "jsonl":"alerts.jsonl"},
+              "targets": [
+                {"kind":"pixel", "id":"left-id", "name":"left", "x":0, "y":0, "rgb":[255,0,0], "tolerance":0},
+                {"kind":"pixel", "id":"right-id", "name":"right", "x":2, "y":0, "rgb":[0,0,255], "tolerance":0}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let mut engine = ScanEngine::new(config, tmp.path(), tmp.path()).unwrap();
+
+        let left = frame_with_pixels(&[(0, 0, [255, 0, 0])]);
+        let first = engine
+            .scan_region_frame("screen", &left, 1.0, "t1", "left")
+            .unwrap();
+        let right = frame_with_pixels(&[(2, 0, [0, 0, 255])]);
+        let second = engine
+            .scan_region_frame("screen", &right, 2.0, "t2", "right")
+            .unwrap();
+        let repeated_left = engine
+            .scan_region_frame("screen", &left, 3.0, "t3", "left-again")
+            .unwrap();
+
+        assert!(first.alert.is_some());
+        assert!(second.alert.is_some());
+        assert!(repeated_left.alert.is_none());
+        assert_eq!(jsonl_events(tmp.path()).len(), 2);
+    }
+
+    #[test]
+    fn evidence_write_failure_does_not_start_the_cooldown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("blocked-data-dir");
+        fs::write(&data_dir, b"not a directory").unwrap();
+        let config = WatchConfig::from_json_str(
+            r#"{
+              "cooldown_seconds": 0,
+              "evidence_cooldown_seconds": 10,
+              "alarm": {"save_dir":"screenshots", "jsonl":"alerts.jsonl"},
+              "targets": [
+                {"kind":"pixel", "id":"red-id", "name":"red", "x":0, "y":0, "rgb":[255,0,0], "tolerance":0}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let mut engine = ScanEngine::new(config, tmp.path(), &data_dir).unwrap();
+        let frame = frame_with_pixels(&[(0, 0, [255, 0, 0])]);
+
+        engine
+            .scan_region_frame("screen", &frame, 1.0, "t1", "blocked")
+            .unwrap_err();
+        fs::remove_file(&data_dir).unwrap();
+        fs::create_dir(&data_dir).unwrap();
+        let retry = engine
+            .scan_region_frame("screen", &frame, 2.0, "t2", "retry")
+            .unwrap();
+
+        assert!(retry.alert.is_some());
+        assert_eq!(jsonl_events(&data_dir).len(), 1);
     }
 
     #[test]

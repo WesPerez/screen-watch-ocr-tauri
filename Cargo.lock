@@ -3627,6 +3627,7 @@ dependencies = [
  "image",
  "png 0.17.16",
  "pure-onnx-ocr",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",

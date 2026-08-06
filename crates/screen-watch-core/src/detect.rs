@@ -1,15 +1,38 @@
 use crate::config::{parse_scales, ConfigError, TargetConfig, WatchConfig};
+use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BinaryHeap, HashMap},
+    fmt,
     fs::File,
     io::{self, BufReader},
     path::{Path, PathBuf},
-    sync::OnceLock,
-    thread,
+    sync::{Arc, OnceLock},
     time::Instant,
 };
 use thiserror::Error;
+
+/// Keep capture/template work in Windows background mode so foreground apps
+/// retain scheduling and I/O priority without reducing scan cadence or changing
+/// match thresholds.
+#[cfg(windows)]
+pub fn enter_background_work_mode() {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+    }
+
+    const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enter_background_work_mode() {}
 
 const COARSE_AREA: u64 = 1280 * 720;
 const QUARTER_AREA: u64 = 1920 * 1080;
@@ -40,6 +63,8 @@ pub enum DetectError {
     },
     #[error("cannot decode template {path}: {message}")]
     TemplateDecode { path: PathBuf, message: String },
+    #[error("cannot create template worker pool: {message}")]
+    TemplateWorkerPool { message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,10 +227,27 @@ fn sample_positions(size: u32) -> Vec<u32> {
     out
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 pub struct PreparedDetector {
     targets: Vec<PreparedTarget>,
     template_workers: usize,
+    template_pool: Option<Arc<ThreadPool>>,
+}
+
+impl fmt::Debug for PreparedDetector {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedDetector")
+            .field("targets", &self.targets)
+            .field("template_workers", &self.template_workers)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for PreparedDetector {
+    fn eq(&self, other: &Self) -> bool {
+        self.targets == other.targets && self.template_workers == other.template_workers
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -417,9 +459,29 @@ impl PreparedDetector {
             };
             targets.push(prepared);
         }
+        let template_workers = config.template_worker_limit();
+        let template_job_count = targets
+            .iter()
+            .filter(|target| matches!(target, PreparedTarget::Template { .. }))
+            .count();
+        let pool_workers = template_worker_count(template_workers, template_job_count);
+        let template_pool = (pool_workers > 1)
+            .then(|| {
+                ThreadPoolBuilder::new()
+                    .num_threads(pool_workers)
+                    .thread_name(|index| format!("screen-watch-template-{index}"))
+                    .start_handler(|_| enter_background_work_mode())
+                    .build()
+                    .map(Arc::new)
+                    .map_err(|err| DetectError::TemplateWorkerPool {
+                        message: err.to_string(),
+                    })
+            })
+            .transpose()?;
         Ok(Self {
             targets,
-            template_workers: config.template_worker_limit(),
+            template_workers,
+            template_pool,
         })
     }
 
@@ -475,7 +537,12 @@ impl PreparedDetector {
             }
         }
 
-        for (index, hit) in run_template_jobs(frame, &template_jobs, self.template_workers) {
+        for (index, hit) in run_template_jobs(
+            frame,
+            &template_jobs,
+            self.template_workers,
+            self.template_pool.as_deref(),
+        ) {
             hits[index] = hit;
         }
         hits.into_iter().flatten().collect()
@@ -743,6 +810,7 @@ fn run_template_jobs(
     frame: &RgbFrame,
     jobs: &[(usize, &PreparedTarget)],
     template_workers: usize,
+    template_pool: Option<&ThreadPool>,
 ) -> Vec<(usize, Option<Match>)> {
     if jobs.is_empty() {
         return Vec::new();
@@ -762,30 +830,19 @@ fn run_template_jobs(
             .collect();
     }
 
-    let chunk_size = jobs.len().div_ceil(worker_count);
     let frame_cache = &frame_cache;
     let exact_index = exact_index.as_ref();
-    thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for chunk in jobs.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                chunk
-                    .iter()
-                    .map(|(index, target)| {
-                        (
-                            *index,
-                            detect_prepared_template(frame_cache, exact_index, target),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }));
-        }
-
-        let mut out = Vec::with_capacity(jobs.len());
-        for handle in handles {
-            out.extend(handle.join().expect("template worker thread panicked"));
-        }
-        out
+    let pool = template_pool.expect("parallel template work requires a worker pool");
+    pool.install(|| {
+        jobs.par_iter()
+            .with_max_len(1)
+            .map(|(index, target)| {
+                (
+                    *index,
+                    detect_prepared_template(frame_cache, exact_index, target),
+                )
+            })
+            .collect()
     })
 }
 
@@ -1944,7 +2001,7 @@ mod tests {
         PreparedDetector, RgbFrame,
     };
     use crate::config::WatchConfig;
-    use std::{fs::File, io::Cursor, path::Path};
+    use std::{fs::File, io::Cursor, path::Path, sync::Arc};
 
     #[test]
     fn pixel_detection_matches_with_tolerance() {
@@ -2415,6 +2472,80 @@ mod tests {
         );
         assert_eq!(matches[0].box_xyxy, [1, 1, 3, 3]);
         assert_eq!(matches[1].box_xyxy, [5, 2, 7, 4]);
+    }
+
+    #[test]
+    fn prepared_detector_clone_reuses_the_bounded_template_pool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let one = RgbFrame::new(2, 2, vec![80; 2 * 2 * 3]).unwrap();
+        let two = RgbFrame::new(3, 3, vec![180; 3 * 3 * 3]).unwrap();
+        write_png(&tmp.path().join("one.png"), &one);
+        write_png(&tmp.path().join("two.png"), &two);
+        let config = WatchConfig::from_json_str(
+            r#"{
+              "template_workers": 8,
+              "targets": [
+                {"kind":"template","name":"one","path":"one.png","threshold":0.99,"scales":[1.0]},
+                {"kind":"template","name":"two","path":"two.png","threshold":0.99,"scales":[1.0]}
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let detector = PreparedDetector::from_config(&config, tmp.path()).unwrap();
+        let clone = detector.clone();
+        let pool = detector.template_pool.as_ref().unwrap();
+
+        assert_eq!(pool.current_num_threads(), 2);
+        assert!(Arc::ptr_eq(pool, clone.template_pool.as_ref().unwrap()));
+        assert_eq!(detector, clone);
+    }
+
+    #[test]
+    fn parallel_template_pool_matches_serial_results_for_uneven_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let templates = [
+            seeded_textured_template(3, 3, 1),
+            seeded_textured_template(7, 5, 2),
+            seeded_textured_template(11, 9, 3),
+            seeded_textured_template(17, 13, 4),
+        ];
+        let mut targets = Vec::new();
+        let mut pixels = vec![7u8; 96 * 64 * 3];
+        for (index, template) in templates.iter().enumerate() {
+            let file_name = format!("uneven-{index}.png");
+            write_png(&tmp.path().join(&file_name), template);
+            paste(
+                &mut pixels,
+                96,
+                5 + index as u32 * 20,
+                7 + index as u32 * 9,
+                template,
+            );
+            targets.push(serde_json::json!({
+                "kind": "template",
+                "id": format!("uneven-{index}"),
+                "name": format!("uneven-{index}"),
+                "path": file_name,
+                "threshold": 0.99,
+                "scales": [1.0]
+            }));
+        }
+        let config_for = |workers| {
+            WatchConfig::from_json_str(
+                &serde_json::json!({
+                    "template_workers": workers,
+                    "targets": targets,
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let serial = PreparedDetector::from_config(&config_for(1), tmp.path()).unwrap();
+        let parallel = PreparedDetector::from_config(&config_for(4), tmp.path()).unwrap();
+        let frame = RgbFrame::new(96, 64, pixels).unwrap();
+
+        assert_eq!(parallel.run(&frame), serial.run(&frame));
     }
 
     #[test]

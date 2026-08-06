@@ -1075,7 +1075,7 @@ async function monitoringState() {
       buttonText: document.querySelector('#profile-monitor-start')?.textContent || '',
       buttonDisabled: Boolean(document.querySelector('#profile-monitor-start')?.disabled),
       logRows: rows,
-      progressRows: rows.filter((text) => text.includes('第 ') && text.includes('扫描')),
+      progressRows: rows.filter((text) => text.includes('第 ') && text.includes('轮') && text.includes('累计')),
       startedRows: rows.filter((text) => text.includes('监控中')).length,
       stoppedRows: rows.filter((text) => text.includes('停止')).length,
       event: parsed?.snapshot ? parsed : null,

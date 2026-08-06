@@ -1,11 +1,13 @@
 use crate::{
     audio::AlarmBeepState,
+    process_presence::{effective_poll_interval, BusyProcessPollPolicy, BusyProcessProbe},
     screen_capture::{capture_screen_region, CaptureRegion},
     window_capture::{capture_window_frame, WindowCaptureModeCache},
     window_sources,
 };
 use screen_watch_core::{
     config::{WatchConfig, WindowAppConfig, WindowConfig},
+    detect::enter_background_work_mode,
     evidence::safe_name,
     ocr::{create_ocr_backend, ocr_unavailable_reason_for_config, OcrSettings},
     scan::{ScanEngine, ScanFrameResult},
@@ -24,6 +26,8 @@ use std::{
 };
 
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const DEFAULT_MIN_IDLE: Duration = Duration::from_millis(80);
+const OVERRUN_IDLE_FLOOR: Duration = Duration::from_millis(250);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const STOP_JOIN_GRACE: Duration = Duration::from_millis(75);
 const START_STOP_JOIN_GRACE: Duration = Duration::from_millis(1200);
@@ -141,6 +145,8 @@ impl MonitorSessionState {
 
         let poll_interval = poll_interval_duration(config.poll_interval_seconds);
         let min_idle = min_idle_duration(&config);
+        let preserve_ocr_cadence = config.has_ocr_targets();
+        let busy_policy = BusyProcessPollPolicy::from_config(&config);
         let mut engine = ScanEngine::new_with_ocr_backend(
             config,
             &base_dir,
@@ -189,6 +195,8 @@ impl MonitorSessionState {
                 sources,
                 poll_interval,
                 min_idle,
+                preserve_ocr_cadence,
+                busy_policy,
                 thread_stop,
                 snapshot,
                 active_generation,
@@ -303,6 +311,8 @@ fn monitor_loop(
     mut sources: MonitorSources,
     poll_interval: Duration,
     min_idle: Duration,
+    preserve_ocr_cadence: bool,
+    busy_policy: BusyProcessPollPolicy,
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<MonitorSessionSnapshot>>,
     active_generation: Arc<AtomicU64>,
@@ -311,7 +321,11 @@ fn monitor_loop(
     hit_sink: Option<Arc<dyn MonitorSessionHitSink>>,
     event_sink: Arc<dyn MonitorSessionEventSink>,
 ) {
+    if !preserve_ocr_cadence {
+        enter_background_work_mode();
+    }
     let mut window_modes = WindowCaptureModeCache::default();
+    let mut busy_probe = BusyProcessProbe::new(busy_policy.clone());
     while !stop.load(Ordering::SeqCst) && active_generation.load(Ordering::SeqCst) == generation {
         let tick_started = Instant::now();
         let clock = clock_now();
@@ -364,6 +378,9 @@ fn monitor_loop(
             }
             beeper.start_for_alarm(engine.alarm_config());
         }
+        let tick_scan_ms = duration_ms(tick_started.elapsed());
+        let busy_active = busy_probe.is_active();
+        let tick_poll_interval = effective_poll_interval(poll_interval, &busy_policy, busy_active);
         if let Some(event) = record_monitor_tick(
             &snapshot,
             &active_generation,
@@ -373,13 +390,19 @@ fn monitor_loop(
             &sources,
             tick_matches as u64,
             tick_hits as u64,
-            duration_ms(tick_started.elapsed()),
+            tick_scan_ms,
+            tick_poll_interval,
             tick_error,
         ) {
             event_sink.emit(event);
         }
         sleep_interruptibly(
-            remaining_poll_interval(poll_interval, tick_started.elapsed()).max(min_idle),
+            next_tick_delay(
+                tick_poll_interval,
+                tick_started.elapsed(),
+                min_idle,
+                preserve_ocr_cadence,
+            ),
             &stop,
         );
     }
@@ -586,6 +609,7 @@ fn record_monitor_tick(
     tick_matches: u64,
     tick_hits: u64,
     tick_scan_ms: u64,
+    poll_interval: Duration,
     tick_error: Option<String>,
 ) -> Option<MonitorSessionEvent> {
     if active_generation.load(Ordering::SeqCst) != generation {
@@ -602,6 +626,7 @@ fn record_monitor_tick(
     status.last_tick_match_count = tick_matches;
     status.last_tick_hit_count = tick_hits;
     status.last_tick_scan_ms = tick_scan_ms;
+    status.poll_interval_ms = poll_interval.as_millis() as u64;
     status.region_count = sources.regions.len();
     status.window_count = sources.window_count();
     status.skipped_windows = sources.skipped_windows();
@@ -634,6 +659,23 @@ fn remaining_poll_interval(poll_interval: Duration, elapsed: Duration) -> Durati
     poll_interval.saturating_sub(elapsed)
 }
 
+fn next_tick_delay(
+    poll_interval: Duration,
+    elapsed: Duration,
+    min_idle: Duration,
+    preserve_ocr_cadence: bool,
+) -> Duration {
+    if elapsed >= poll_interval {
+        if preserve_ocr_cadence {
+            min_idle
+        } else {
+            min_idle.max(OVERRUN_IDLE_FLOOR)
+        }
+    } else {
+        remaining_poll_interval(poll_interval, elapsed).max(min_idle)
+    }
+}
+
 fn duration_ms(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
 }
@@ -642,17 +684,22 @@ fn poll_interval_duration(seconds: f64) -> Duration {
     if !seconds.is_finite() || seconds <= 0.0 {
         return MIN_POLL_INTERVAL;
     }
-    Duration::from_secs_f64(seconds).max(MIN_POLL_INTERVAL)
+    Duration::try_from_secs_f64(seconds)
+        .unwrap_or(MIN_POLL_INTERVAL)
+        .max(MIN_POLL_INTERVAL)
 }
 
 fn min_idle_duration(config: &WatchConfig) -> Duration {
-    config
+    match config
         .extra
         .get("min_idle_seconds")
         .and_then(|value| value.as_f64())
-        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-        .map(Duration::from_secs_f64)
-        .unwrap_or(Duration::ZERO)
+    {
+        Some(seconds) if seconds.is_finite() && seconds >= 0.0 => {
+            Duration::try_from_secs_f64(seconds).unwrap_or(DEFAULT_MIN_IDLE)
+        }
+        _ => DEFAULT_MIN_IDLE,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -678,11 +725,11 @@ fn clock_now() -> MonitorClock {
 #[cfg(test)]
 mod tests {
     use super::{
-        alerted_target_ids, mark_stopped, min_idle_duration, poll_interval_duration,
-        record_monitor_tick, remaining_poll_interval, started_event, stopped_event,
-        window_source_name, AlarmBeepState, MonitorClock, MonitorSessionEventKind,
+        alerted_target_ids, mark_stopped, min_idle_duration, next_tick_delay,
+        poll_interval_duration, record_monitor_tick, remaining_poll_interval, started_event,
+        stopped_event, window_source_name, AlarmBeepState, MonitorClock, MonitorSessionEventKind,
         MonitorSessionSnapshot, MonitorSessionState, MonitorSources, MonitorWorker,
-        MIN_POLL_INTERVAL, START_STOP_JOIN_GRACE,
+        DEFAULT_MIN_IDLE, MIN_POLL_INTERVAL, OVERRUN_IDLE_FLOOR, START_STOP_JOIN_GRACE,
     };
     use screen_watch_core::{
         config::{WatchConfig, WindowAppConfig, WindowConfig},
@@ -712,6 +759,7 @@ mod tests {
         assert_eq!(poll_interval_duration(0.001), MIN_POLL_INTERVAL);
         assert_eq!(poll_interval_duration(-1.0), MIN_POLL_INTERVAL);
         assert_eq!(poll_interval_duration(f64::NAN), MIN_POLL_INTERVAL);
+        assert_eq!(poll_interval_duration(1e300), MIN_POLL_INTERVAL);
         assert_eq!(poll_interval_duration(0.25), Duration::from_millis(250));
     }
 
@@ -732,10 +780,57 @@ mod tests {
     }
 
     #[test]
+    fn next_tick_delay_uses_overrun_backpressure_floor() {
+        assert_eq!(
+            next_tick_delay(
+                Duration::from_millis(1200),
+                Duration::from_millis(1500),
+                Duration::from_millis(80),
+                false,
+            ),
+            OVERRUN_IDLE_FLOOR
+        );
+        assert_eq!(
+            next_tick_delay(
+                Duration::from_millis(1200),
+                Duration::from_millis(450),
+                Duration::from_millis(80),
+                false,
+            ),
+            Duration::from_millis(750)
+        );
+    }
+
+    #[test]
+    fn ocr_cadence_does_not_add_overrun_backpressure_sleep() {
+        assert_eq!(
+            next_tick_delay(
+                Duration::from_millis(1200),
+                Duration::from_millis(1500),
+                Duration::from_millis(80),
+                true,
+            ),
+            Duration::from_millis(80)
+        );
+    }
+
+    #[test]
     fn profile_min_idle_is_applied_from_config_extra() {
         let config =
             WatchConfig::from_json_str(r#"{"targets":[],"min_idle_seconds":0.08}"#).unwrap();
         assert_eq!(min_idle_duration(&config), Duration::from_millis(80));
+    }
+
+    #[test]
+    fn min_idle_defaults_to_a_cpu_yield_floor() {
+        let missing = WatchConfig::from_json_str(r#"{"targets":[]}"#).unwrap();
+        let invalid = WatchConfig::from_json_str(r#"{"targets":[],"min_idle_seconds":0}"#).unwrap();
+        let too_large =
+            WatchConfig::from_json_str(r#"{"targets":[],"min_idle_seconds":1e300}"#).unwrap();
+
+        assert_eq!(min_idle_duration(&missing), DEFAULT_MIN_IDLE);
+        assert_eq!(min_idle_duration(&invalid), Duration::ZERO);
+        assert_eq!(min_idle_duration(&too_large), DEFAULT_MIN_IDLE);
     }
 
     #[test]
@@ -866,6 +961,7 @@ mod tests {
             101,
             99,
             1234,
+            Duration::from_millis(250),
             Some("old error".to_string()),
         );
 
@@ -969,6 +1065,7 @@ mod tests {
             5,
             3,
             456,
+            Duration::from_millis(750),
             Some("capture failed".to_string()),
         )
         .unwrap();
@@ -985,6 +1082,7 @@ mod tests {
         assert_eq!(event.snapshot.last_tick_match_count, 5);
         assert_eq!(event.snapshot.last_tick_hit_count, 3);
         assert_eq!(event.snapshot.last_tick_scan_ms, 456);
+        assert_eq!(event.snapshot.poll_interval_ms, 750);
         assert_eq!(event.snapshot.error_count, 1);
         assert_eq!(event.snapshot.last_error.as_deref(), Some("capture failed"));
         assert_eq!(event.snapshot.region_count, 2);
@@ -1015,6 +1113,7 @@ mod tests {
             0,
             0,
             0,
+            Duration::from_millis(250),
             None,
         )
         .unwrap();
@@ -1056,6 +1155,7 @@ mod tests {
             0,
             0,
             0,
+            Duration::from_millis(250),
             None,
         )
         .unwrap();
@@ -1104,6 +1204,7 @@ mod tests {
             6,
             4,
             789,
+            Duration::from_millis(750),
             Some("capture failed".to_string()),
         )
         .unwrap();
@@ -1180,7 +1281,7 @@ mod tests {
         assert_eq!(snapshot["windowCount"], 2);
         assert_eq!(snapshot["skippedWindows"], 1);
         assert_eq!(snapshot["skippedWindowApps"], 2);
-        assert_eq!(snapshot["pollIntervalMs"], 250);
+        assert_eq!(snapshot["pollIntervalMs"], 750);
     }
 
     #[test]

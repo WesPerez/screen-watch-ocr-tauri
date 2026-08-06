@@ -19,8 +19,9 @@ use tempfile::NamedTempFile;
 
 pub const PROFILE_COUNT: u32 = 5;
 pub const PROFILE_SOURCE_WORKERS: usize = 1;
-pub const PROFILE_TEMPLATE_WORKERS: usize = 4;
+pub const PROFILE_TEMPLATE_WORKERS: usize = 2;
 pub const PROFILE_MIN_IDLE_SECONDS: f64 = 0.08;
+pub const PROFILE_EVIDENCE_COOLDOWN_SECONDS: f64 = 10.0;
 pub const WINDOW_GEOMETRY_MODE_LOGICAL_INNER_PHYSICAL_POSITION: &str =
     "logical_inner_physical_position_v2";
 pub const WINDOW_GEOMETRY_MODE_PHYSICAL_OUTER: &str = "physical_outer_v1";
@@ -181,6 +182,8 @@ pub struct ProfileWatchConfigOptions {
     pub source_workers: usize,
     #[serde(default = "default_profile_min_idle_seconds")]
     pub min_idle_seconds: f64,
+    #[serde(default = "default_profile_evidence_cooldown_seconds")]
+    pub evidence_cooldown_seconds: f64,
     #[serde(default = "default_profile_alarm_beep")]
     pub beep: bool,
     #[serde(default = "default_profile_beep_seconds")]
@@ -207,6 +210,7 @@ impl Default for ProfileWatchConfigOptions {
             template_workers: default_profile_template_workers(),
             source_workers: default_profile_source_workers(),
             min_idle_seconds: default_profile_min_idle_seconds(),
+            evidence_cooldown_seconds: default_profile_evidence_cooldown_seconds(),
             beep: default_profile_alarm_beep(),
             beep_seconds: default_profile_beep_seconds(),
             beep_volume: default_profile_beep_volume(),
@@ -391,6 +395,12 @@ pub fn profile_watch_config_from_targets(
     );
     if let Some(value) = Number::from_f64(options.min_idle_seconds) {
         extra.insert("min_idle_seconds".to_string(), Value::Number(value));
+    }
+    if let Some(value) = Number::from_f64(options.evidence_cooldown_seconds) {
+        extra.insert(
+            "evidence_cooldown_seconds".to_string(),
+            Value::Number(value),
+        );
     }
 
     let config = WatchConfig {
@@ -1579,7 +1589,18 @@ fn default_profile_poll_interval_seconds() -> f64 {
 }
 
 fn default_profile_template_workers() -> usize {
-    PROFILE_TEMPLATE_WORKERS
+    resolve_template_workers(
+        std::env::var("SCREENWATCH_TEMPLATE_WORKERS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn resolve_template_workers(env_value: Option<&str>) -> usize {
+    env_value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(PROFILE_TEMPLATE_WORKERS)
 }
 
 fn default_profile_source_workers() -> usize {
@@ -1588,6 +1609,10 @@ fn default_profile_source_workers() -> usize {
 
 fn default_profile_min_idle_seconds() -> f64 {
     PROFILE_MIN_IDLE_SECONDS
+}
+
+fn default_profile_evidence_cooldown_seconds() -> f64 {
+    PROFILE_EVIDENCE_COOLDOWN_SECONDS
 }
 
 fn default_profile_alarm_beep() -> bool {
@@ -1621,13 +1646,14 @@ mod tests {
         profile_watch_config_from_targets, read_profile_at, read_profile_state_at,
         read_profile_targets, read_window_geometry_at, read_window_placement_at,
         record_profile_hits_at, record_target_hits, remove_profile_target_at,
-        reorder_profile_target_at, save_last_profile_at, save_max_alerts_at,
-        save_profile_sources_at, save_window_geometry_at, save_window_placement_at,
-        screenshots_dir, set_profile_target_enabled_at, state_path, target_enabled,
-        target_identity, template_name, template_stamp, template_suffix, templates_dir,
-        toggle_all_profile_targets_at, window_key, write_rgb_png, ProfileWatchConfigOptions,
-        WindowGeometry, WindowGeometryMode, WindowPlacement, PROFILE_COUNT,
-        PROFILE_MIN_IDLE_SECONDS, PROFILE_SOURCE_WORKERS, PROFILE_TEMPLATE_WORKERS,
+        reorder_profile_target_at, resolve_template_workers, save_last_profile_at,
+        save_max_alerts_at, save_profile_sources_at, save_window_geometry_at,
+        save_window_placement_at, screenshots_dir, set_profile_target_enabled_at, state_path,
+        target_enabled, target_identity, template_name, template_stamp, template_suffix,
+        templates_dir, toggle_all_profile_targets_at, window_key, write_rgb_png,
+        ProfileWatchConfigOptions, WindowGeometry, WindowGeometryMode, WindowPlacement,
+        PROFILE_COUNT, PROFILE_EVIDENCE_COOLDOWN_SECONDS, PROFILE_MIN_IDLE_SECONDS,
+        PROFILE_SOURCE_WORKERS, PROFILE_TEMPLATE_WORKERS,
     };
     use crate::config::{
         RegionConfig, ScaleSpec, TargetConfig, WatchConfig, WindowAppConfig, WindowConfig,
@@ -2208,6 +2234,10 @@ mod tests {
         assert_eq!(options.template_workers, 3);
         assert_eq!(options.source_workers, 2);
         assert_eq!(options.min_idle_seconds, 0.75);
+        assert_eq!(
+            options.evidence_cooldown_seconds,
+            PROFILE_EVIDENCE_COOLDOWN_SECONDS
+        );
         assert_eq!(options.beep_seconds, 1.5);
         assert_eq!(options.beep_volume, 30);
         assert_eq!(options.max_templates, 33);
@@ -2370,6 +2400,28 @@ mod tests {
             (config.extra["min_idle_seconds"].as_f64().unwrap() - PROFILE_MIN_IDLE_SECONDS).abs()
                 < f64::EPSILON
         );
+        assert!(
+            (config.extra["evidence_cooldown_seconds"].as_f64().unwrap()
+                - PROFILE_EVIDENCE_COOLDOWN_SECONDS)
+                .abs()
+                < f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn resolve_template_workers_honors_positive_env_and_falls_back() {
+        assert_eq!(resolve_template_workers(None), PROFILE_TEMPLATE_WORKERS);
+        assert_eq!(resolve_template_workers(Some("")), PROFILE_TEMPLATE_WORKERS);
+        assert_eq!(
+            resolve_template_workers(Some("0")),
+            PROFILE_TEMPLATE_WORKERS
+        );
+        assert_eq!(
+            resolve_template_workers(Some("-1")),
+            PROFILE_TEMPLATE_WORKERS
+        );
+        assert_eq!(resolve_template_workers(Some("3")), 3);
+        assert_eq!(resolve_template_workers(Some(" 4 ")), 4);
     }
 
     #[test]

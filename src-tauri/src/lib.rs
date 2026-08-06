@@ -3,6 +3,7 @@ mod clipboard_import;
 mod dwm_preview;
 mod monitor_session;
 mod preview_cache;
+mod process_presence;
 mod screen_capture;
 mod single_instance;
 mod startup;

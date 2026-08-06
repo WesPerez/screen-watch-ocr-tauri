@@ -218,6 +218,14 @@ impl WatchConfig {
             .iter()
             .any(|target| matches!(target, TargetConfig::OcrText { .. }))
     }
+
+    pub fn evidence_cooldown_seconds(&self) -> f64 {
+        self.extra
+            .get("evidence_cooldown_seconds")
+            .and_then(Value::as_f64)
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+            .unwrap_or(0.0)
+    }
 }
 
 impl Default for ScaleSpec {
@@ -482,6 +490,23 @@ mod tests {
         .unwrap();
         assert_eq!(config.template_workers, 0);
         assert_eq!(config.template_worker_limit(), 1);
+    }
+
+    #[test]
+    fn evidence_cooldown_accepts_only_positive_finite_seconds() {
+        let configured =
+            WatchConfig::from_json_str(r#"{"evidence_cooldown_seconds":10,"targets":[]}"#).unwrap();
+        assert_eq!(configured.evidence_cooldown_seconds(), 10.0);
+
+        for text in [
+            r#"{"targets":[]}"#,
+            r#"{"evidence_cooldown_seconds":0,"targets":[]}"#,
+            r#"{"evidence_cooldown_seconds":-1,"targets":[]}"#,
+            r#"{"evidence_cooldown_seconds":"10","targets":[]}"#,
+        ] {
+            let config = WatchConfig::from_json_str(text).unwrap();
+            assert_eq!(config.evidence_cooldown_seconds(), 0.0);
+        }
     }
 
     #[test]
