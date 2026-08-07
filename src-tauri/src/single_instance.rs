@@ -47,8 +47,7 @@ impl SingleInstanceGuard {
         let on_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(on_wake);
         let join = thread::Builder::new()
             .name("screen-watch-tauri-single-instance".to_string())
-            .spawn(move || run_listener(listener, stop_for_thread, on_wake))
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+            .spawn(move || run_listener(listener, stop_for_thread, on_wake))?;
 
         Ok(Self {
             #[cfg(test)]

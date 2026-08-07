@@ -21,7 +21,7 @@ Manual gate runbook: [docs/MANUAL_GATES.md](docs/MANUAL_GATES.md)
 Current measured lite executable size after release-size tuning:
 
 - Python/PyInstaller baseline: 102,021,797 bytes, about 97.3 MiB.
-- Rust/Tauri lite exe: 3,565,568 bytes, about 3.40 MiB and about 3.50% of the
+- Rust/Tauri lite exe: 5,970,944 bytes, about 5.69 MiB and about 5.85% of the
   Python executable.
 - Rust/Tauri full exe with native OCR backend linked: last verified at
   9,515,008 bytes, about 9.07 MiB, with OCR models still external.
@@ -38,10 +38,10 @@ lite build.
 Current core migration tests:
 
 - Python baseline: 98 tests.
-- Rust core: 117 tests, plus 3 ignored template benchmark gates.
-- Tauri shell/backend: 82 tests, plus 16 desktop-only manual gates ignored by
+- Rust core: 139 tests, plus 4 ignored template/desktop benchmark gates.
+- Tauri shell/backend: 112 tests, plus 17 desktop-only manual gates ignored by
   default.
-- Frontend behavior: 89 tests.
+- Frontend behavior: 105 tests.
 
 ## Compatibility Contract
 

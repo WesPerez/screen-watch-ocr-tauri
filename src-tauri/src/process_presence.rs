@@ -194,7 +194,7 @@ fn config_process_names(config: &WatchConfig, key: &str) -> Option<Vec<String>> 
             let names = items
                 .iter()
                 .filter_map(Value::as_str)
-                .flat_map(|item| split_process_names(item))
+                .flat_map(split_process_names)
                 .collect::<Vec<_>>();
             Some(names)
         }
@@ -459,6 +459,19 @@ mod tests {
                 Some("General.exe"),
             ),
             vec!["Legacy.exe".to_string()]
+        );
+
+        let array_config = WatchConfig::from_json_str(
+            r#"{"targets":[],"busy_process_names":["Alpha.exe, Beta.exe",42,"Gamma.exe"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_busy_process_names_from_sources(&array_config, None, None),
+            vec![
+                "Alpha.exe".to_string(),
+                "Beta.exe".to_string(),
+                "Gamma.exe".to_string()
+            ]
         );
     }
 

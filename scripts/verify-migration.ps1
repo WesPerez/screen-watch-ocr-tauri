@@ -606,6 +606,7 @@ function Assert-PackageScriptContract {
         "python:profile:compat" = "powershell -ExecutionPolicy Bypass -File scripts/python-profile-compat-smoke.ps1"
         "manual:evidence" = "powershell -ExecutionPolicy Bypass -File scripts/manual-gate-evidence.ps1"
         "evidence:references" = "powershell -ExecutionPolicy Bypass -File scripts/evidence-reference-check.ps1"
+        "evidence:references:self-test" = "powershell -ExecutionPolicy Bypass -File scripts/evidence-reference-check.ps1 -SelfTest"
         "webview:visual:smoke" = "node scripts/webview-visual-smoke.mjs"
         "webview:clipboard:smoke" = "node scripts/webview-visual-smoke.mjs --gate clipboard"
         "webview:scan:smoke" = "node scripts/webview-visual-smoke.mjs --gate scan"
@@ -1001,21 +1002,30 @@ function Assert-AcceptanceCurrentStatusContract {
     }
 
     $acceptanceSource = Get-Content -LiteralPath $acceptancePath -Raw
-
-    foreach ($expected in @(
+    $deliverablePath = Join-Path $ProjectRootPath "release-single\ScreenWatchOCRTauri.exe"
+    $expectedValues = @(
             "Current status snapshot as of",
-            "docs\VERIFICATION_RUN_20260707_2245.md",
+            "docs\VERIFICATION_RUN_20260807.md",
             "docs\COMPARISON_AUDIT.md",
             "19 pass, 0 blocked, 0 fail, 0 missing, 0 incomplete,",
             "release-single\ScreenWatchOCRTauri.exe",
-            "3,591,168 bytes",
-            "1D03E007175F987B95E2523C16E611F27CD71A86C10EED9AAB0AC24EA5D189FE",
             "Windows GUI subsystem",
             "## Remaining Validation Boundaries",
             "600-second soak",
             "WebView2-present Windows machines",
             "PP-OCRv6/RapidOCR-native profile"
-        )) {
+        )
+    if (Test-Path -LiteralPath $deliverablePath -PathType Leaf) {
+        $deliverable = Get-Item -LiteralPath $deliverablePath
+        $deliverableBytes = $deliverable.Length.ToString(
+            "N0",
+            [Globalization.CultureInfo]::InvariantCulture
+        )
+        $deliverableSha256 = (Get-ExeSha256 $deliverable.FullName).ToUpperInvariant()
+        $expectedValues += "$deliverableBytes bytes", $deliverableSha256
+    }
+
+    foreach ($expected in $expectedValues) {
         Assert-TextContains "acceptance current status contract" $acceptanceSource $expected
     }
 
@@ -1831,7 +1841,7 @@ function Assert-LegacyVisibleWorkflowContract {
             Name = "region and match settings"
             Legacy = @("def region_for", "def detector_config", "self.threshold", "self.interval_ms")
             HtmlIds = @("profile-region-left", "profile-region-top", "profile-region-width", "profile-region-height", "profile-threshold", "profile-scales", "profile-interval-ms", "profile-cooldown", "profile-beep", "profile-beep-seconds", "profile-beep-volume", "profile-max-templates", "profile-max-alerts")
-            Frontend = @("buildProfileOptions", "profileRegionInputs", "profileRegion", "persistProfileSources", 'querySelector("#profile-threshold")', "legacyMaxAlerts = options.maxAlerts ?? legacyMaxAlerts")
+            Frontend = @("buildProfileOptions", "profileRegionInputs", "profileRegion", "persistProfileSources", 'querySelector("#profile-threshold")', "legacyMaxAlerts = profileOptions.maxAlerts ?? legacyMaxAlerts")
             Commands = @("save_profile_sources", "build_profile_watch_config")
         },
         @{
@@ -2601,9 +2611,9 @@ function Assert-SingleFileDeliverableContract {
     Assert-TextContains "comparison audit current deliverable size" $audit "- Size: $($exeItem.Length) bytes"
     Assert-TextContains "comparison audit current deliverable hash" $audit "- SHA-256: ``$sha256``"
     Assert-TextContains `
-        "comparison audit current full verifier summary" `
+        "comparison audit current verifier summary" `
         $audit `
-        "Earlier full verifier evidence passed Python 98, Rust core 121 / 3 ignored, Tauri 88 / 16 ignored, OCR feature 25 / 2 ignored, frontend 103"
+        "| Main migration verifier | Current full verifier"
     Assert-TextContains `
         "comparison audit manual evidence status" `
         $audit `
@@ -2681,6 +2691,7 @@ $summary = [ordered]@{
     manualGateEvidenceSelfTest = $null
     manualGateEvidenceRiskContract = $null
     evidenceReferenceContract = $null
+    evidenceReferenceSelfTest = $null
     frontendCommandContract = $null
     frontendCommandArgumentContract = $null
     frontendDomContract = $null
@@ -2990,6 +3001,13 @@ Invoke-CapturedStep `
     -Script { powershell -ExecutionPolicy Bypass -File scripts\manual-gate-evidence.ps1 -SelfTest } `
     -SuppressOutput | Out-Null
 $summary.manualGateEvidenceSelfTest = "passed"
+
+Invoke-CapturedStep `
+    -Name "Evidence reference self-test" `
+    -WorkingDirectory $ProjectRootPath `
+    -Script { powershell -ExecutionPolicy Bypass -File scripts\evidence-reference-check.ps1 -SelfTest } `
+    -SuppressOutput | Out-Null
+$summary.evidenceReferenceSelfTest = "passed"
 
 Invoke-CapturedStep `
     -Name "Evidence reference contract" `

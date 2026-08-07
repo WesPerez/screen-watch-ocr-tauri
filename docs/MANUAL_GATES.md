@@ -45,11 +45,17 @@ npm run manual:evidence
 ```
 
 To verify that current evidence records do not point at missing local result
-files, screenshots, logs, or the delivered exe, run:
+files, screenshots, or logs, and that the delivered exe is valid when present,
+run:
 
 ```powershell
 npm run evidence:references
 ```
+
+The ignored `release-single\ScreenWatchOCRTauri.exe` is treated as an optional
+local delivery artifact in a clean source checkout. When it is present, the
+single-file verifier checks its size, SHA-256, and Windows GUI subsystem; it is
+never eligible for a historical cleanup exemption.
 
 During partial work, use `-AllowNonPass` to check field completeness without
 claiming all gates have passed.

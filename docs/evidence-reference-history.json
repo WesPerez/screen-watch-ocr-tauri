@@ -1,0 +1,252 @@
+{
+  "version": 1,
+  "status": "historical-cleaned",
+  "recordedOn": "2026-08-07",
+  "reason": "These references document the dated 2026-07-07 and 2026-07-26 verification runs. The referenced target and log artifacts were intentionally removed during repository cleanup because they are ignored, reproducible local outputs; the Markdown records remain as historical summaries.",
+  "entries": [
+    {
+      "document": "docs/manual-gate-evidence/baseline-before-manual-gates.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\python-baseline-current-20260707-0656.log"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/installer-repeatability-smoke.md",
+      "references": [
+        "target\\installer-smoke-tauri-identity-20260706-234853\\full",
+        "target\\installer-smoke-tauri-identity-20260706-234853\\lite",
+        "target\\release\\bundle\\nsis",
+        "target\\release\\screen-watch-ocr-tauri.exe"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/legacy-late-window-e2e-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\legacy-late-window-loaded-missing-20260707-224804.png",
+        "docs\\manual-gate-evidence\\logs\\legacy-late-window-monitoring-20260707-224804.png",
+        "docs\\manual-gate-evidence\\logs\\legacy-late-window-scan-hit-20260707-224804.png",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224804-app.log",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224804-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\webview-visual-smoke\\20260707-224804\\localappdata"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/legacy-profile-e2e-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\legacy-profile-loaded-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\legacy-profile-monitoring-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\legacy-profile-scan-hit-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224646-app.log",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224646-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\webview-visual-smoke\\20260707-224646\\inputs",
+        "target\\webview-visual-smoke\\20260707-224646\\localappdata"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/ocr-lite-boundary-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\ocr-lite-boundary-monitor-error-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\ocr-lite-boundary-scan-error-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224646-app.log",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224646-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\webview-visual-smoke\\20260707-224646\\inputs",
+        "target\\webview-visual-smoke\\20260707-224646\\localappdata"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/packaged-app-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\packaged-smoke-loop-20260707-192844.log",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/packaged-python-tauri-coexistence-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\coexistence-smoke-20260707-213630-result.json"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/packaged-tray-menu-and-icon-smoke.md",
+      "references": [
+        "target\\release\\screen-watch-ocr-tauri.build-info.json"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/production-template-performance-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\production-template-parity-smoke-20260707-221918-result.json",
+        "target\\production-template-parity-smoke\\20260707-220324",
+        "target\\production-template-parity-smoke\\20260707-221918\\production-template-parity-config.json",
+        "target\\production-template-parity-smoke\\20260707-221918\\production-template-parity-frame.png"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/profile-clipboard-paste-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\profile-clipboard-file-paste-20260707-234353.png",
+        "docs\\manual-gate-evidence\\logs\\profile-clipboard-image-paste-20260707-234353.png",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-234353-app.log",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-234353-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\release\\screen-watch-ocr-tauri.exe",
+        "target\\webview-visual-smoke\\20260707-234353\\inputs",
+        "target\\webview-visual-smoke\\20260707-234353\\localappdata"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/profile-monitoring-restart-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\profile-monitoring-prepared-20260726-050549.png",
+        "docs\\manual-gate-evidence\\logs\\profile-monitoring-running-20260726-050549.png",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260726-050549-app.log",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260726-050549-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\release\\screen-watch-ocr-tauri.exe"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/profile-monitoring-soak-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\profile-monitoring-soak-mid-20260707-225749.png",
+        "docs\\manual-gate-evidence\\logs\\profile-monitoring-soak-prepared-20260707-225749.png",
+        "docs\\manual-gate-evidence\\logs\\profile-monitoring-soak-running-20260707-225749.png",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-225749-app.log",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-225749-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\webview-visual-smoke\\20260707-225749\\localappdata"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/profile-one-shot-scan-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\profile-one-shot-scan-hit-20260707-234426.png",
+        "docs\\manual-gate-evidence\\logs\\profile-one-shot-scan-prepared-20260707-234426.png",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-234426-app.log",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-234426-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\release\\screen-watch-ocr-tauri.exe",
+        "target\\webview-visual-smoke\\20260707-234426\\localappdata"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/python-read-tauri-profile-compat-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\python-profile-compat-smoke-20260707-213630-result.json"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/real-ocr-model-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-214357-chinese-alert.log",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-214357-chinese-monitor.log",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-214357-chinese-ready.log",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-214357-chinese-screen-monitor.log",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-214357-english-alert-number.log",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-214357-english-error-percent.log",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-214357-english-ocr-test.log",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-214357-english-ready.log",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-214357-english-scan-complete.log",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-214357-result.json",
+        "docs\\manual-gate-evidence\\logs\\ocr-text-parity-smoke-20260707-214331-result.json",
+        "target\\ocr-corpus-smoke",
+        "target\\ocr-model-smoke",
+        "target\\ocr-model-smoke\\monkt-ppocrv5-chinese",
+        "target\\ocr-model-smoke\\monkt-ppocrv5-english",
+        "target\\ocr-model-smoke\\ready-smoke.png",
+        "target\\ocr-model-smoke\\zh-ready-smoke.png"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/template-gallery-visual-workflow-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\template-gallery-captured-source-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\template-gallery-cleared-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\template-gallery-context-menu-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\template-gallery-imported-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\template-gallery-reordered-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224646-app.log",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224646-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\webview-visual-smoke\\20260707-224646\\inputs",
+        "target\\webview-visual-smoke\\20260707-224646\\localappdata"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/webview-layout-resize-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\webview-layout-resized-20260707-234534.png",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-234534-app.log",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-234534-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\release\\screen-watch-ocr-tauri.exe",
+        "target\\webview-visual-smoke\\20260707-234534\\localappdata"
+      ]
+    },
+    {
+      "document": "docs/manual-gate-evidence/webview-source-preview-visual-smoke.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\webview-source-preview-initial-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\webview-source-preview-partial-scroll-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\webview-source-preview-restored-20260707-224646.png",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224646-app.log",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224646-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\webview-visual-smoke\\20260707-224646\\inputs",
+        "target\\webview-visual-smoke\\20260707-224646\\localappdata"
+      ]
+    },
+    {
+      "document": "docs/VERIFICATION_RUN_20260707_1654.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\coexistence-smoke-20260707-165344-result.json",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-164827-result.json",
+        "docs\\manual-gate-evidence\\logs\\ocr-text-parity-smoke-20260707-164825-result.json",
+        "docs\\manual-gate-evidence\\logs\\python-profile-compat-smoke-20260707-164743-result.json"
+      ]
+    },
+    {
+      "document": "docs/VERIFICATION_RUN_20260707_1903.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\coexistence-smoke-20260707-182936-result.json",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-183233-result.json",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-183408-result.json",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-184743-result.json",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\webview-visual-smoke"
+      ]
+    },
+    {
+      "document": "docs/VERIFICATION_RUN_20260707_1947.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\coexistence-smoke-20260707-195458-result.json",
+        "docs\\manual-gate-evidence\\logs\\ocr-corpus-smoke-20260707-201558-result.json",
+        "docs\\manual-gate-evidence\\logs\\ocr-text-parity-smoke-20260707-201541-result.json",
+        "docs\\manual-gate-evidence\\logs\\packaged-smoke-loop-20260707-192844.log",
+        "docs\\manual-gate-evidence\\logs\\python-profile-compat-smoke-20260707-200613-result.json",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-193356-result.json",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-193519-result.json",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-193601-result.json",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-200036-result.json",
+        "target\\ocr-corpus-smoke",
+        "target\\ocr-model-smoke",
+        "target\\release\\screen-watch-ocr-tauri.build-info.json",
+        "target\\webview-visual-smoke"
+      ]
+    },
+    {
+      "document": "docs/VERIFICATION_RUN_20260707_2245.md",
+      "references": [
+        "docs\\manual-gate-evidence\\logs\\production-template-parity-smoke-20260707-221918-result.json",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224646-result.json",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-224804-result.json",
+        "docs\\manual-gate-evidence\\logs\\webview-visual-smoke-20260707-225749-result.json",
+        "target\\release\\screen-watch-ocr-tauri.exe",
+        "target\\webview-visual-smoke\\20260707-224646"
+      ]
+    }
+  ]
+}

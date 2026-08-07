@@ -11,7 +11,7 @@ use screen_watch_core::{
     evidence::safe_name,
     ocr::{create_ocr_backend, ocr_unavailable_reason_for_config, OcrSettings},
     scan::{ScanEngine, ScanFrameResult},
-    sources::ResolvedRegion,
+    sources::{ResolvedRegion, ResolvedSources},
 };
 use serde::Serialize;
 use std::{
@@ -97,6 +97,24 @@ struct MonitorWorker {
     generation: u64,
 }
 
+struct MonitorLoopOptions {
+    poll_interval: Duration,
+    min_idle: Duration,
+    preserve_ocr_cadence: bool,
+    busy_policy: BusyProcessPollPolicy,
+    beeper: AlarmBeepState,
+    hit_sink: Option<Arc<dyn MonitorSessionHitSink>>,
+    event_sink: Arc<dyn MonitorSessionEventSink>,
+}
+
+struct MonitorTickStats {
+    matches: u64,
+    hits: u64,
+    scan_ms: u64,
+    poll_interval: Duration,
+    error: Option<String>,
+}
+
 impl Default for MonitorSessionSnapshot {
     fn default() -> Self {
         Self {
@@ -126,14 +144,15 @@ impl MonitorSessionState {
         &self,
         config: WatchConfig,
         base_dir: PathBuf,
-        regions: Vec<ResolvedRegion>,
-        windows: Vec<WindowConfig>,
-        window_apps: Vec<WindowAppConfig>,
+        sources: ResolvedSources,
         beeper: AlarmBeepState,
         hit_sink: Option<Arc<dyn MonitorSessionHitSink>>,
         event_sink: Arc<dyn MonitorSessionEventSink>,
     ) -> Result<MonitorSessionSnapshot, String> {
-        if regions.is_empty() && windows.is_empty() && window_apps.is_empty() {
+        if sources.regions.is_empty()
+            && sources.windows.is_empty()
+            && sources.window_apps.is_empty()
+        {
             return Err("monitoring session has no screen or window sources".to_string());
         }
         let settings = OcrSettings::from_env();
@@ -154,7 +173,8 @@ impl MonitorSessionState {
             create_ocr_backend(&settings),
         )
         .map_err(|err| err.to_string())?;
-        let mut sources = MonitorSources::new(regions, windows, window_apps);
+        let mut sources =
+            MonitorSources::new(sources.regions, sources.windows, sources.window_apps);
         if let Err(err) = sources.refresh_remembered_windows() {
             sources.last_error = Some(err);
         }
@@ -193,17 +213,19 @@ impl MonitorSessionState {
             monitor_loop(
                 &mut engine,
                 sources,
-                poll_interval,
-                min_idle,
-                preserve_ocr_cadence,
-                busy_policy,
                 thread_stop,
                 snapshot,
                 active_generation,
                 generation,
-                beeper,
-                hit_sink,
-                event_sink,
+                MonitorLoopOptions {
+                    poll_interval,
+                    min_idle,
+                    preserve_ocr_cadence,
+                    busy_policy,
+                    beeper,
+                    hit_sink,
+                    event_sink,
+                },
             );
         });
 
@@ -309,18 +331,21 @@ fn join_worker_if_finished(
 fn monitor_loop(
     engine: &mut ScanEngine,
     mut sources: MonitorSources,
-    poll_interval: Duration,
-    min_idle: Duration,
-    preserve_ocr_cadence: bool,
-    busy_policy: BusyProcessPollPolicy,
     stop: Arc<AtomicBool>,
     snapshot: Arc<Mutex<MonitorSessionSnapshot>>,
     active_generation: Arc<AtomicU64>,
     generation: u64,
-    beeper: AlarmBeepState,
-    hit_sink: Option<Arc<dyn MonitorSessionHitSink>>,
-    event_sink: Arc<dyn MonitorSessionEventSink>,
+    options: MonitorLoopOptions,
 ) {
+    let MonitorLoopOptions {
+        poll_interval,
+        min_idle,
+        preserve_ocr_cadence,
+        busy_policy,
+        beeper,
+        hit_sink,
+        event_sink,
+    } = options;
     if !preserve_ocr_cadence {
         enter_background_work_mode();
     }
@@ -388,11 +413,13 @@ fn monitor_loop(
             &stop,
             &clock,
             &sources,
-            tick_matches as u64,
-            tick_hits as u64,
-            tick_scan_ms,
-            tick_poll_interval,
-            tick_error,
+            MonitorTickStats {
+                matches: tick_matches as u64,
+                hits: tick_hits as u64,
+                scan_ms: tick_scan_ms,
+                poll_interval: tick_poll_interval,
+                error: tick_error,
+            },
         ) {
             event_sink.emit(event);
         }
@@ -606,12 +633,15 @@ fn record_monitor_tick(
     stop: &AtomicBool,
     clock: &MonitorClock,
     sources: &MonitorSources,
-    tick_matches: u64,
-    tick_hits: u64,
-    tick_scan_ms: u64,
-    poll_interval: Duration,
-    tick_error: Option<String>,
+    tick: MonitorTickStats,
 ) -> Option<MonitorSessionEvent> {
+    let MonitorTickStats {
+        matches: tick_matches,
+        hits: tick_hits,
+        scan_ms: tick_scan_ms,
+        poll_interval,
+        error: tick_error,
+    } = tick;
     if active_generation.load(Ordering::SeqCst) != generation {
         return None;
     }
@@ -728,14 +758,15 @@ mod tests {
         alerted_target_ids, mark_stopped, min_idle_duration, next_tick_delay,
         poll_interval_duration, record_monitor_tick, remaining_poll_interval, started_event,
         stopped_event, window_source_name, AlarmBeepState, MonitorClock, MonitorSessionEventKind,
-        MonitorSessionSnapshot, MonitorSessionState, MonitorSources, MonitorWorker,
-        DEFAULT_MIN_IDLE, MIN_POLL_INTERVAL, OVERRUN_IDLE_FLOOR, START_STOP_JOIN_GRACE,
+        MonitorSessionSnapshot, MonitorSessionState, MonitorSources, MonitorTickStats,
+        MonitorWorker, DEFAULT_MIN_IDLE, MIN_POLL_INTERVAL, OVERRUN_IDLE_FLOOR,
+        START_STOP_JOIN_GRACE,
     };
     use screen_watch_core::{
         config::{WatchConfig, WindowAppConfig, WindowConfig},
         detect::Match,
         scan::ScanFrameResult,
-        sources::{BBox, ResolvedRegion},
+        sources::{BBox, ResolvedRegion, ResolvedSources},
     };
     use std::{
         fs,
@@ -914,13 +945,15 @@ mod tests {
             .start_sources_with_events(
                 config,
                 std::env::temp_dir(),
-                Vec::new(),
-                Vec::new(),
-                vec![WindowAppConfig {
-                    title: "missing app window".to_string(),
-                    ordinal: 1,
-                    extra: Default::default(),
-                }],
+                ResolvedSources {
+                    regions: Vec::new(),
+                    windows: Vec::new(),
+                    window_apps: vec![WindowAppConfig {
+                        title: "missing app window".to_string(),
+                        ordinal: 1,
+                        extra: Default::default(),
+                    }],
+                },
                 AlarmBeepState::default(),
                 None,
                 Arc::new(TestEventSink),
@@ -958,11 +991,13 @@ mod tests {
             &stop,
             &clock,
             &sources,
-            101,
-            99,
-            1234,
-            Duration::from_millis(250),
-            Some("old error".to_string()),
+            MonitorTickStats {
+                matches: 101,
+                hits: 99,
+                scan_ms: 1234,
+                poll_interval: Duration::from_millis(250),
+                error: Some("old error".to_string()),
+            },
         );
 
         assert_eq!(event, None);
@@ -985,9 +1020,11 @@ mod tests {
             .start_sources_with_events(
                 config,
                 std::env::temp_dir(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
+                ResolvedSources {
+                    regions: Vec::new(),
+                    windows: Vec::new(),
+                    window_apps: Vec::new(),
+                },
                 AlarmBeepState::default(),
                 None,
                 Arc::new(TestEventSink),
@@ -1010,18 +1047,20 @@ mod tests {
             .start_sources_with_events(
                 config,
                 std::env::temp_dir(),
-                vec![ResolvedRegion {
-                    name: "screen".to_string(),
-                    monitor: 1,
-                    bbox: BBox {
-                        left: 0,
-                        top: 0,
-                        width: 16,
-                        height: 16,
-                    },
-                }],
-                Vec::new(),
-                Vec::new(),
+                ResolvedSources {
+                    regions: vec![ResolvedRegion {
+                        name: "screen".to_string(),
+                        monitor: 1,
+                        bbox: BBox {
+                            left: 0,
+                            top: 0,
+                            width: 16,
+                            height: 16,
+                        },
+                    }],
+                    windows: Vec::new(),
+                    window_apps: Vec::new(),
+                },
                 AlarmBeepState::default(),
                 None,
                 Arc::new(TestEventSink),
@@ -1062,11 +1101,13 @@ mod tests {
             &stop,
             &clock,
             &sources,
-            5,
-            3,
-            456,
-            Duration::from_millis(750),
-            Some("capture failed".to_string()),
+            MonitorTickStats {
+                matches: 5,
+                hits: 3,
+                scan_ms: 456,
+                poll_interval: Duration::from_millis(750),
+                error: Some("capture failed".to_string()),
+            },
         )
         .unwrap();
 
@@ -1110,11 +1151,13 @@ mod tests {
             &stop,
             &clock,
             &sources,
-            0,
-            0,
-            0,
-            Duration::from_millis(250),
-            None,
+            MonitorTickStats {
+                matches: 0,
+                hits: 0,
+                scan_ms: 0,
+                poll_interval: Duration::from_millis(250),
+                error: None,
+            },
         )
         .unwrap();
 
@@ -1152,11 +1195,13 @@ mod tests {
             &stop,
             &clock,
             &sources,
-            0,
-            0,
-            0,
-            Duration::from_millis(250),
-            None,
+            MonitorTickStats {
+                matches: 0,
+                hits: 0,
+                scan_ms: 0,
+                poll_interval: Duration::from_millis(250),
+                error: None,
+            },
         )
         .unwrap();
 
@@ -1201,11 +1246,13 @@ mod tests {
             &stop,
             &clock,
             &sources,
-            6,
-            4,
-            789,
-            Duration::from_millis(750),
-            Some("capture failed".to_string()),
+            MonitorTickStats {
+                matches: 6,
+                hits: 4,
+                scan_ms: 789,
+                poll_interval: Duration::from_millis(750),
+                error: Some("capture failed".to_string()),
+            },
         )
         .unwrap();
         let value = serde_json::to_value(event).unwrap();
@@ -1395,9 +1442,11 @@ mod tests {
             .start_sources_with_events(
                 config,
                 tmp.path().to_path_buf(),
-                regions,
-                Vec::new(),
-                Vec::new(),
+                ResolvedSources {
+                    regions,
+                    windows: Vec::new(),
+                    window_apps: Vec::new(),
+                },
                 AlarmBeepState::default(),
                 None,
                 Arc::new(TestEventSink),
@@ -1445,15 +1494,17 @@ mod tests {
             .start_sources_with_events(
                 config,
                 tmp.path().to_path_buf(),
-                Vec::new(),
-                vec![WindowConfig {
-                    name: "app-window".to_string(),
-                    title: window.title,
-                    display: window.display,
-                    hwnd: Some(window.hwnd),
-                    extra: Default::default(),
-                }],
-                Vec::new(),
+                ResolvedSources {
+                    regions: Vec::new(),
+                    windows: vec![WindowConfig {
+                        name: "app-window".to_string(),
+                        title: window.title,
+                        display: window.display,
+                        hwnd: Some(window.hwnd),
+                        extra: Default::default(),
+                    }],
+                    window_apps: Vec::new(),
+                },
                 AlarmBeepState::default(),
                 None,
                 Arc::new(TestEventSink),

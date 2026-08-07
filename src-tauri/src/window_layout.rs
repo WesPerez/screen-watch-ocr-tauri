@@ -227,18 +227,20 @@ pub fn apply_saved_window_geometry(app: &AppHandle) {
 fn schedule_restore_completion(app: AppHandle) {
     thread::spawn(move || {
         let deadline = Instant::now() + RESTORE_MAX_DELAY;
-        let Some(state) = app.try_state::<WindowLayoutState>() else {
-            return;
-        };
-        let mut observed_generation = state.restore_generation();
-        drop(state);
-        loop {
-            thread::sleep(RESTORE_QUIET_PERIOD);
+        let mut observed_generation = {
             let Some(state) = app.try_state::<WindowLayoutState>() else {
                 return;
             };
-            let current_generation = state.restore_generation();
-            drop(state);
+            state.restore_generation()
+        };
+        loop {
+            thread::sleep(RESTORE_QUIET_PERIOD);
+            let current_generation = {
+                let Some(state) = app.try_state::<WindowLayoutState>() else {
+                    return;
+                };
+                state.restore_generation()
+            };
             if current_generation == observed_generation || Instant::now() >= deadline {
                 break;
             }

@@ -293,9 +293,7 @@ impl UnavailableOcrBackend {
     }
 
     pub fn from_availability(availability: OcrAvailability) -> Self {
-        let reason = if !availability.enabled {
-            availability.reason
-        } else if !availability.module_compiled {
+        let reason = if !availability.enabled || !availability.module_compiled {
             availability.reason
         } else if !availability.models_ready {
             if availability.missing_models.is_empty() {
@@ -307,9 +305,7 @@ impl UnavailableOcrBackend {
                     availability.missing_models.join(", ")
                 )
             }
-        } else if !availability.backend_ready {
-            availability.reason
-        } else if !availability.available {
+        } else if !availability.backend_ready || !availability.available {
             availability.reason
         } else {
             "OCR backend was requested through the unavailable backend path".to_string()
@@ -858,7 +854,7 @@ mod tests {
             assert!(probe.attempted);
             assert!(!probe.initialized);
             assert!(probe.reason.contains("failed to initialize"));
-            assert!(probe.error.as_deref().unwrap_or_default().len() > 0);
+            assert!(!probe.error.as_deref().unwrap_or_default().is_empty());
         } else {
             assert!(!probe.attempted);
             assert!(!probe.initialized);

@@ -102,6 +102,14 @@ pub struct TemplateMatch {
     pub scale: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SearchBounds {
+    left: u32,
+    top: u32,
+    max_x: u32,
+    max_y: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct GrayFrame {
     width: u32,
@@ -1059,10 +1067,12 @@ fn find_template_exact_gray_bounded(
         template,
         &anchor,
         &samples,
-        0,
-        0,
-        max_x,
-        max_y,
+        SearchBounds {
+            left: 0,
+            top: 0,
+            max_x,
+            max_y,
+        },
         max_positions,
     )
 }
@@ -1095,10 +1105,12 @@ fn find_template_exact_gray_in_region(
         template,
         &anchor,
         &samples,
-        left,
-        top,
-        max_x,
-        max_y,
+        SearchBounds {
+            left,
+            top,
+            max_x,
+            max_y,
+        },
         u64::MAX,
     )
 }
@@ -1108,20 +1120,17 @@ fn find_template_exact_gray_in_bounds(
     template: &GrayFrame,
     anchor: &ExactGrayAnchor,
     samples: &[(u32, u32, f32)],
-    left: u32,
-    top: u32,
-    max_x: u32,
-    max_y: u32,
+    bounds: SearchBounds,
     max_positions: u64,
 ) -> Option<TemplateMatch> {
-    if max_x < left || max_y < top || max_positions == 0 {
+    if bounds.max_x < bounds.left || bounds.max_y < bounds.top || max_positions == 0 {
         return None;
     }
-    let scan_width = max_x as usize + 1;
+    let scan_width = bounds.max_x as usize + 1;
     let mut scanned_positions = 0u64;
-    let scan_width = scan_width.saturating_sub(left as usize);
-    for y in top..=max_y {
-        let row_start = ((y + anchor.y) * frame.width + left + anchor.x) as usize;
+    let scan_width = scan_width.saturating_sub(bounds.left as usize);
+    for y in bounds.top..=bounds.max_y {
+        let row_start = ((y + anchor.y) * frame.width + bounds.left + anchor.x) as usize;
         let row = &frame.pixels[row_start..row_start + scan_width];
         'candidate: for (x_offset, value) in row.iter().enumerate() {
             if scanned_positions >= max_positions {
@@ -1131,7 +1140,7 @@ fn find_template_exact_gray_in_bounds(
             if *value != anchor.value {
                 continue;
             }
-            let x = left + x_offset as u32;
+            let x = bounds.left + x_offset as u32;
             for (sample_x, sample_y, value) in samples {
                 if frame.pixel(x + *sample_x, y + *sample_y) != *value {
                     continue 'candidate;
@@ -1775,10 +1784,12 @@ fn find_template_best_gray_in_region_cached(
             if let Some(hit) = find_template_best_gray_in_region_sparse_refine(
                 frame,
                 template,
-                left,
-                top,
-                right,
-                bottom,
+                SearchBounds {
+                    left,
+                    top,
+                    max_x: right - template.width,
+                    max_y: bottom - template.height,
+                },
                 template_stats,
                 integral,
             ) {
@@ -1849,19 +1860,14 @@ fn should_use_sparse_refine(
 fn find_template_best_gray_in_region_sparse_refine(
     frame: &GrayFrame,
     template: &GrayFrame,
-    left: u32,
-    top: u32,
-    right: u32,
-    bottom: u32,
+    bounds: SearchBounds,
     template_stats: (f32, f32),
     integral: Option<&GrayFrameIntegral>,
 ) -> Option<TemplateMatch> {
     let samples = SparseTemplateSamples::from_template(template)?;
-    let max_x = right - template.width;
-    let max_y = bottom - template.height;
     let mut pool = BinaryHeap::<CandidateLoc>::with_capacity(SPARSE_REFINE_CANDIDATES);
-    for y in top..=max_y {
-        for x in left..=max_x {
+    for y in bounds.top..=bounds.max_y {
+        for x in bounds.left..=bounds.max_x {
             let score = samples.score_at(frame, x, y);
             if pool.len() < SPARSE_REFINE_CANDIDATES {
                 pool.push(CandidateLoc { score, x, y });
@@ -2241,6 +2247,58 @@ mod tests {
         };
 
         assert!(super::coarse_plan(&frame, &template).is_none());
+    }
+
+    #[test]
+    fn sparse_refine_search_includes_bounded_right_and_bottom_edges() {
+        let template_rgb = seeded_textured_template(32, 32, 9);
+        let template = super::GrayFrame::from_rgb(&template_rgb);
+        let search_left = 7;
+        let search_top = 5;
+        let search_right = 70;
+        let search_bottom = 66;
+        let hit_left = search_right - template.width;
+        let hit_top = search_bottom - template.height;
+        let mut pixels = vec![7; 80 * 72 * 3];
+        paste(&mut pixels, 80, hit_left, hit_top, &template_rgb);
+
+        let changed = (((hit_top + 17) * 80 + hit_left + 11) * 3) as usize;
+        pixels[changed] = pixels[changed].saturating_add(1);
+        let frame = super::GrayFrame::from_rgb(&RgbFrame::new(80, 72, pixels).unwrap());
+
+        assert!(super::should_use_sparse_refine(
+            &template,
+            search_left,
+            search_top,
+            search_right,
+            search_bottom,
+        ));
+        assert!(super::find_template_exact_gray_in_region(
+            &frame,
+            &template,
+            search_left,
+            search_top,
+            search_right,
+            search_bottom,
+        )
+        .is_none());
+
+        let hit = super::find_template_best_gray_in_region_cached(
+            &frame,
+            &template,
+            search_left,
+            search_top,
+            search_right,
+            search_bottom,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            hit.box_xyxy,
+            [hit_left, hit_top, search_right, search_bottom]
+        );
+        assert!(hit.score > 0.99);
     }
 
     #[test]

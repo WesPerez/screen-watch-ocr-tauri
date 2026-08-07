@@ -28,7 +28,7 @@ pub fn user_data_dir_from_env(env: DataDirEnv) -> PathBuf {
             .local_app_data
             .or_else(|| env.home.map(|home| home.join("AppData").join("Local")))
             .unwrap_or_else(|| PathBuf::from("."));
-        return base.join(APP_NAME);
+        base.join(APP_NAME)
     }
 
     #[cfg(target_os = "macos")]
@@ -38,7 +38,7 @@ pub fn user_data_dir_from_env(env: DataDirEnv) -> PathBuf {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Library")
             .join("Application Support");
-        return base.join(APP_NAME);
+        base.join(APP_NAME)
     }
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]

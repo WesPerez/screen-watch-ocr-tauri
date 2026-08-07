@@ -2273,7 +2273,7 @@ mod tests {
 
     #[test]
     fn window_key_uses_the_legacy_nul_separator() {
-        assert_eq!(window_key("Demo", 2), "Demo\02");
+        assert_eq!(window_key("Demo", 2), concat!("Demo", "\0", "2"));
     }
 
     #[test]

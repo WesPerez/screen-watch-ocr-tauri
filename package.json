@@ -24,6 +24,7 @@
     "python:profile:compat": "powershell -ExecutionPolicy Bypass -File scripts/python-profile-compat-smoke.ps1",
     "manual:evidence": "powershell -ExecutionPolicy Bypass -File scripts/manual-gate-evidence.ps1",
     "evidence:references": "powershell -ExecutionPolicy Bypass -File scripts/evidence-reference-check.ps1",
+    "evidence:references:self-test": "powershell -ExecutionPolicy Bypass -File scripts/evidence-reference-check.ps1 -SelfTest",
     "webview:visual:smoke": "node scripts/webview-visual-smoke.mjs",
     "webview:clipboard:smoke": "node scripts/webview-visual-smoke.mjs --gate clipboard",
     "webview:scan:smoke": "node scripts/webview-visual-smoke.mjs --gate scan",

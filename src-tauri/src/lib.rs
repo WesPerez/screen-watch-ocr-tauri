@@ -292,9 +292,7 @@ fn start_monitoring_with_config_and_hit_sink(
     state.start_sources_with_events(
         config,
         base_dir,
-        sources.regions,
-        sources.windows,
-        sources.window_apps,
+        sources,
         beep_state.inner().clone(),
         hit_sink,
         Arc::new(TauriMonitorEventSink {
@@ -535,6 +533,8 @@ fn retain_cached_preview_sources(
     preview_cache.retain_keys(source_keys.iter().map(String::as_str))
 }
 
+// The flat arguments are the stable Tauri IPC contract used by the frontend.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn sync_dwm_preview(
     window: tauri::Window,
@@ -2063,7 +2063,7 @@ mod tests {
         let image = data_dir.join("templates").join("target.png");
         fs::create_dir_all(image.parent().unwrap()).unwrap();
         fs::create_dir_all(&profiles).unwrap();
-        fs::write(&image, &[0x89, b'P', b'N', b'G']).unwrap();
+        fs::write(&image, [0x89, b'P', b'N', b'G']).unwrap();
         fs::write(
             profiles.join("profile_1.json"),
             serde_json::to_string_pretty(&json!({
@@ -2579,18 +2579,20 @@ mod tests {
             .start_sources_with_events(
                 config,
                 data_dir.clone(),
-                vec![ResolvedRegion {
-                    name: "profile-monitor-smoke".to_string(),
-                    monitor: 1,
-                    bbox: BBox {
-                        left: 0,
-                        top: 0,
-                        width: 32,
-                        height: 32,
-                    },
-                }],
-                Vec::new(),
-                Vec::new(),
+                ResolvedSources {
+                    regions: vec![ResolvedRegion {
+                        name: "profile-monitor-smoke".to_string(),
+                        monitor: 1,
+                        bbox: BBox {
+                            left: 0,
+                            top: 0,
+                            width: 32,
+                            height: 32,
+                        },
+                    }],
+                    windows: Vec::new(),
+                    window_apps: Vec::new(),
+                },
                 AlarmBeepState::default(),
                 Some(Arc::new(ProfileHitSink {
                     path: profile.clone(),

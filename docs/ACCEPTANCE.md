@@ -24,13 +24,13 @@ Detailed real-workflow gates are tracked in [FUNCTIONAL_ACCEPTANCE.md](FUNCTIONA
 
 ## Current Rust/Tauri Verification
 
-- Current status snapshot as of 2026-07-07 23:03 +08:00:
-  `docs\VERIFICATION_RUN_20260707_2245.md` and
+- Current status snapshot as of 2026-08-07 11:58 +08:00:
+  `docs\VERIFICATION_RUN_20260807.md` and
   `docs\COMPARISON_AUDIT.md` are the current top-level evidence records. The
   manual evidence gate is `19 pass, 0 blocked, 0 fail, 0 missing, 0 incomplete,
   0 invalid`; the delivered single-file exe is
-  `release-single\ScreenWatchOCRTauri.exe`, 3,591,168 bytes, SHA-256
-  `1D03E007175F987B95E2523C16E611F27CD71A86C10EED9AAB0AC24EA5D189FE`, and the
+  `release-single\ScreenWatchOCRTauri.exe`, 5,970,944 bytes, SHA-256
+  `B97843DB3129071FC375A7D900B4F92E48BBB9659B641936ADA1A065925608DC`, and the
   migration verifier locks it as a Windows GUI subsystem executable.
 - `scripts\verify-migration.ps1` is the repeatable migration gate. It runs the
   static Python test inventory check, Python baseline count check, Rust
@@ -148,8 +148,8 @@ Detailed real-workflow gates are tracked in [FUNCTIONAL_ACCEPTANCE.md](FUNCTIONA
   gates`, `rustCoreTests: 115 passed, 1 ignored`, `tauriTests: 79 passed, 16
   ignored`, `ocrFeatureTests: 23 passed`, `liteSizeGate: passed`, and
   `releaseBuildInfo: lite, sha256 recorded`.
-- `powershell -ExecutionPolicy Bypass -File scripts\verify-migration.ps1 -SkipPython -SkipRelease -IncludePackagedSmoke`:
-  passed against lite SHA-256 `8BA5F93B...`. The packaged smoke staged a
+- `powershell -ExecutionPolicy Bypass -File scripts\packaged-smoke.ps1 -ExePath .\release-single\ScreenWatchOCRTauri.exe`:
+  passed against lite SHA-256 `B97843DB...`. The packaged smoke staged a
   temporary app root and isolated `LOCALAPPDATA`, copied 5 legacy files without
   deleting the source, verified `--start-minimized`, restored legacy client
   geometry `1180x740`, exercised close-to-tray and second-instance wake, resized
