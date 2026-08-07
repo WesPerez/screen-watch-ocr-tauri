@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
+  mkdirSync,
   statSync,
   readFileSync,
   writeFileSync,
@@ -64,6 +65,20 @@ if (result.status === 0) {
     join("target", "release", `screen-watch-ocr-tauri.${flavor}.build-info.json`),
     buildInfoText,
   );
+
+  if (flavor === "lite") {
+    const deliveryDir = "release-single";
+    const deliveryPath = join(deliveryDir, "ScreenWatchOCRTauri.exe");
+    mkdirSync(deliveryDir, { recursive: true });
+    copyFileSync(exePath, deliveryPath);
+    const deliverySha256 = createHash("sha256")
+      .update(readFileSync(deliveryPath))
+      .digest("hex");
+    if (deliverySha256 !== executableSha256) {
+      throw new Error(`Copied delivery executable hash mismatch: ${deliveryPath}`);
+    }
+    console.log(`releaseSingle: ${deliveryPath}`);
+  }
 }
 
 process.exit(result.status ?? 1);

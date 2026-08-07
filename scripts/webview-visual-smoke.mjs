@@ -18,8 +18,8 @@ const defaultExePath = path.join(
 );
 const evidenceDir = path.join(
   windowsProjectRoot,
-  "docs",
-  "manual-gate-evidence",
+  "target",
+  "webview-visual-smoke-evidence",
 );
 const evidenceLogDir = path.join(evidenceDir, "logs");
 const buildInfoPath = path.join(
@@ -30,7 +30,7 @@ const buildInfoPath = path.join(
 );
 
 const args = new Set(process.argv.slice(2));
-const shouldWriteRecords = !args.has("--no-record");
+const shouldWriteRecords = args.has("--record") && !args.has("--no-record");
 const gateMode = valueArg("--gate") || "all";
 const exePath = path.resolve(
   valueArg("--exe-path") || process.env.SCREENWATCH_WEBVIEW_SMOKE_EXE || defaultExePath,
@@ -2686,7 +2686,7 @@ function evidenceRecord({ gateTitle, status, observed, evidenceFiles, remainingR
     `Completion status: ${status}`,
     `Date/time: ${new Date().toISOString()}`,
     `Machine: ${os.hostname()}`,
-    "Worktree note: Tauri repo present; smoke used isolated LOCALAPPDATA and did not modify the Python baseline",
+    "Worktree note: self-contained Tauri smoke used isolated LOCALAPPDATA and generated ignored target evidence",
     `Command(s) and exit code(s): ${smokeCommandText()}; exit 0`,
     `Release build-info hash: ${releaseHash}`,
     `Model/image/evidence dirs: ${modelImageEvidenceDirsText()}`,

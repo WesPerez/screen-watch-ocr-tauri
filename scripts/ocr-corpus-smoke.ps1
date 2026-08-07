@@ -16,7 +16,7 @@ if (-not $ChineseModelDir) {
     $ChineseModelDir = Join-Path $ProjectRootPath "target\ocr-model-smoke\monkt-ppocrv5-chinese"
 }
 if (-not $OutputDir) {
-    $OutputDir = Join-Path $ProjectRootPath "docs\manual-gate-evidence\logs"
+    $OutputDir = Join-Path $ProjectRootPath "target\ocr-corpus-smoke\logs"
 }
 if (-not $ImageDir) {
     $ImageDir = Join-Path $ProjectRootPath "target\ocr-corpus-smoke"

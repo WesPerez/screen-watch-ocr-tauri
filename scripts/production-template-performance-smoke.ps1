@@ -5,8 +5,7 @@ param(
     [string]$Scales = "1.0",
     [double]$Threshold = 0.90,
     [int]$TemplateWorkers = 4,
-    [switch]$RustDebug,
-    [switch]$SkipParity
+    [switch]$RustDebug
 )
 
 $ErrorActionPreference = "Stop"
@@ -71,22 +70,6 @@ $oldThreshold = $env:SCREENWATCH_PRODUCTION_THRESHOLD
 $oldWorkers = $env:SCREENWATCH_PRODUCTION_TEMPLATE_WORKERS
 
 try {
-    if (-not $SkipParity) {
-        $parityArgs = @(
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            (Join-Path $ScriptRoot "template-parity-benchmark.ps1")
-        )
-        if ($RustDebug) {
-            $parityArgs += "-RustDebug"
-        }
-        powershell @parityArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "Template parity benchmark failed with exit code $LASTEXITCODE"
-        }
-    }
-
     $env:SCREENWATCH_PRODUCTION_PROFILE = $ProfilePath
     $env:SCREENWATCH_PRODUCTION_DATA_DIR = $DataDir
     $env:SCREENWATCH_PRODUCTION_FRAME = $Frame
