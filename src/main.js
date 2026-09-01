@@ -2556,6 +2556,7 @@ async function startProfileMonitoring() {
   updateRunControls();
   status.textContent = "启动 profile 监控...";
   try {
+    await refreshWindows();
     await persistProfileSources();
     const session = await invoke("start_profile_monitoring_session", {
       profileNumber: selectedProfileNumber(),
