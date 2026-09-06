@@ -1716,6 +1716,7 @@ async function startMonitoring() {
 async function stopMonitoring() {
   const status = document.querySelector("#status");
   const result = document.querySelector("#scan-result");
+  const refreshProfileOnStop = profileMonitoringActive;
   cancelProfileMonitoringRestart();
   monitoringUiGeneration += 1;
   stopMonitoringHeartbeat();
@@ -1733,6 +1734,9 @@ async function stopMonitoring() {
     status.textContent = monitoringStatusText(session);
     appendLog(monitoringActive ? "已请求停止" : "已停止");
     updateRunControls();
+    if (refreshProfileOnStop) {
+      await loadProfile();
+    }
   } catch (error) {
     result.textContent = String(error);
     status.textContent = String(error);

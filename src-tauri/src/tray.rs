@@ -14,6 +14,7 @@ use tauri::{
     AppHandle, Manager, Runtime, Window, WindowEvent,
 };
 
+use crate::monitor_session::MonitorSessionState;
 use crate::window_layout;
 
 pub const TRAY_ID: &str = "screen-watch-ocr-tauri-main";
@@ -152,6 +153,7 @@ pub fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
     match menu_action_for_id(event.id().as_ref()) {
         Some(TrayMenuAction::ShowMainWindow) => show_main_window(app),
         Some(TrayMenuAction::Exit) => {
+            let _ = app.state::<MonitorSessionState>().stop_for_exit();
             window_layout::flush(app);
             app.exit(0);
         }

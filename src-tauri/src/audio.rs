@@ -65,12 +65,16 @@ fn duration_from_seconds(seconds: f64) -> Option<Duration> {
 fn play_beep_for(duration: Duration, volume: i32) {
     let deadline = Instant::now() + duration;
     let step = Duration::from_millis(u64::from(DEFAULT_BEEP_MILLISECONDS));
+    let silent = clamp_volume(volume) == 0;
+    let wave = (!silent).then(|| beep_wave(volume));
     while Instant::now() < deadline {
-        if clamp_volume(volume) == 0 {
+        if silent {
             thread::sleep(step);
             continue;
         }
-        play_wave_memory(&beep_wave(volume));
+        if let Some(wave) = wave.as_deref() {
+            play_wave_memory(wave);
+        }
     }
 }
 

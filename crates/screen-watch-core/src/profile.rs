@@ -685,6 +685,7 @@ pub fn save_profile_sources_at(
     profile_path: impl AsRef<Path>,
     options: ProfileWatchConfigOptions,
 ) -> io::Result<ProfileSourcesSaveResult> {
+    let _guard = state_file_guard();
     let profile_path = profile_path.as_ref();
     let mut data = read_profile_data(profile_path)?;
     let original = data.clone();
@@ -850,6 +851,7 @@ pub fn normalize_profile_file_at(
     data_dir: impl AsRef<Path>,
     profile: u32,
 ) -> io::Result<bool> {
+    let _guard = state_file_guard();
     let profile_path = profile_path.as_ref();
     let text = match fs::read_to_string(profile_path) {
         Ok(text) => text,
@@ -887,12 +889,10 @@ pub fn normalize_profile_file_at(
             "targets".to_string(),
             Value::Array(kept.into_iter().map(Value::Object).collect()),
         );
-        let serialized = serde_json::to_string_pretty(&data)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         if let Some(parent) = profile_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(profile_path, format!("{serialized}\n"))?;
+        write_profile_data(profile_path, &data)?;
     }
     Ok(changed)
 }
@@ -922,6 +922,7 @@ pub fn add_profile_template_frames_at(
     frames: &[RgbFrame],
     max_templates: usize,
 ) -> io::Result<AddTemplateImagesResult> {
+    let _guard = state_file_guard();
     if max_templates < 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1008,6 +1009,7 @@ pub fn reorder_profile_target_at(
     from_index: usize,
     insert_index: usize,
 ) -> io::Result<ProfileTargetsEditResult> {
+    let _guard = state_file_guard();
     let profile_path = profile_path.as_ref();
     let data_dir = data_dir.as_ref();
     let mut data = read_profile_data(profile_path)?;
@@ -1055,6 +1057,7 @@ pub fn remove_profile_target_at(
     profile: u32,
     index: usize,
 ) -> io::Result<ProfileTargetsEditResult> {
+    let _guard = state_file_guard();
     let profile_path = profile_path.as_ref();
     let data_dir = data_dir.as_ref();
     let mut data = read_profile_data(profile_path)?;
@@ -1085,6 +1088,7 @@ pub fn clear_profile_targets_at(
     profile_path: impl AsRef<Path>,
     data_dir: impl AsRef<Path>,
 ) -> io::Result<ProfileTargetsEditResult> {
+    let _guard = state_file_guard();
     let profile_path = profile_path.as_ref();
     let data_dir = data_dir.as_ref();
     let mut data = read_profile_data(profile_path)?;
@@ -1117,6 +1121,7 @@ pub fn set_profile_target_enabled_at(
     index: usize,
     enabled: bool,
 ) -> io::Result<ProfileTargetsEnabledResult> {
+    let _guard = state_file_guard();
     let profile_path = profile_path.as_ref();
     let mut data = read_profile_data(profile_path)?;
     let mut targets = profile_targets_from_data(&data);
@@ -1137,6 +1142,7 @@ pub fn set_profile_target_enabled_at(
 pub fn toggle_all_profile_targets_at(
     profile_path: impl AsRef<Path>,
 ) -> io::Result<ProfileTargetsEnabledResult> {
+    let _guard = state_file_guard();
     let profile_path = profile_path.as_ref();
     let mut data = read_profile_data(profile_path)?;
     let mut targets = profile_targets_from_data(&data);
@@ -1208,6 +1214,7 @@ pub fn clear_profile_target_hit_count_at(
     profile_path: impl AsRef<Path>,
     target_id: &str,
 ) -> io::Result<ProfileTargetsEditResult> {
+    let _guard = state_file_guard();
     let profile_path = profile_path.as_ref();
     let mut data = read_profile_data(profile_path)?;
     let mut targets = profile_targets_from_data(&data);
@@ -1231,6 +1238,7 @@ fn update_profile_targets(
     profile_path: impl AsRef<Path>,
     update: impl FnOnce(&mut [Map<String, Value>]) -> bool,
 ) -> io::Result<bool> {
+    let _guard = state_file_guard();
     let profile_path = profile_path.as_ref();
     let text = match fs::read_to_string(profile_path) {
         Ok(text) => text,
@@ -1255,9 +1263,7 @@ fn update_profile_targets(
             "targets".to_string(),
             Value::Array(targets.into_iter().map(Value::Object).collect()),
         );
-        let serialized = serde_json::to_string_pretty(&data)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        fs::write(profile_path, format!("{serialized}\n"))?;
+        write_profile_data(profile_path, &data)?;
     }
     Ok(changed)
 }

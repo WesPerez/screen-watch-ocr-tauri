@@ -53,8 +53,11 @@ use std::{
     collections::HashSet,
     path::Path,
     path::PathBuf,
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{Emitter, Manager};
 use window_sources::{AppWindow, WindowSourceResolution};
@@ -642,11 +645,19 @@ fn record_profile_hits(profile_number: u32, target_ids: Vec<String>) -> Result<b
 
 #[tauri::command]
 fn clear_profile_target_hit_count(
+    state: tauri::State<'_, MonitorSessionState>,
     profile_number: u32,
     target_id: String,
 ) -> Result<ProfileTargetsEditResult, String> {
     let (_, path) = checked_profile_path(profile_number)?;
-    clear_profile_target_hit_count_at(path, &target_id).map_err(|err| err.to_string())
+    let mut result = None;
+    state.clear_profile_target_hit_count(&path, &target_id, || {
+        result = Some(
+            clear_profile_target_hit_count_at(&path, &target_id).map_err(|err| err.to_string())?,
+        );
+        Ok(())
+    })?;
+    result.ok_or_else(|| "profile hit clear did not produce a result".to_string())
 }
 
 #[tauri::command]
@@ -899,7 +910,7 @@ fn start_profile_monitoring_session(
         beep_state,
         config,
         data_dir,
-        Some(Arc::new(ProfileHitSink { path })),
+        Some(Arc::new(ProfileHitSink::new(path))),
     )
 }
 
@@ -1429,9 +1440,53 @@ struct TauriMonitorEventSink {
     window: tauri::Window,
 }
 
-#[derive(Clone)]
 struct ProfileHitSink {
     path: PathBuf,
+    operation_lock: Mutex<()>,
+    pending: Mutex<Vec<String>>,
+    last_flush: Mutex<Option<Instant>>,
+    closed: AtomicBool,
+}
+
+const PROFILE_HIT_FLUSH_INTERVAL: Duration = Duration::from_secs(3);
+
+impl ProfileHitSink {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            operation_lock: Mutex::new(()),
+            pending: Mutex::new(Vec::new()),
+            last_flush: Mutex::new(None),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    fn flush_pending_locked(&self) -> Result<bool, String> {
+        let target_ids = {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| "profile hit queue is poisoned".to_string())?;
+            if pending.is_empty() {
+                return Ok(false);
+            }
+            std::mem::take(&mut *pending)
+        };
+        match record_profile_hits_at(&self.path, &target_ids) {
+            Ok(changed) => {
+                if let Ok(mut last_flush) = self.last_flush.lock() {
+                    *last_flush = Some(Instant::now());
+                }
+                Ok(changed)
+            }
+            Err(err) => {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.splice(0..0, target_ids);
+                }
+                Err(err.to_string())
+            }
+        }
+    }
 }
 
 impl MonitorSessionEventSink for TauriMonitorEventSink {
@@ -1442,10 +1497,79 @@ impl MonitorSessionEventSink for TauriMonitorEventSink {
 }
 
 impl MonitorSessionHitSink for ProfileHitSink {
-    fn record(&self, target_ids: &[String]) -> Result<(), String> {
-        record_profile_hits_at(&self.path, target_ids)
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+    fn record(&self, target_ids: &[String]) -> Result<bool, String> {
+        let _operation = self
+            .operation_lock
+            .lock()
+            .map_err(|_| "profile hit operation is poisoned".to_string())?;
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        self.pending
+            .lock()
+            .map_err(|_| "profile hit queue is poisoned".to_string())?
+            .extend(target_ids.iter().cloned());
+        let due = self
+            .last_flush
+            .lock()
+            .map(|last_flush| {
+                last_flush.is_none_or(|flushed| flushed.elapsed() >= PROFILE_HIT_FLUSH_INTERVAL)
+            })
+            .unwrap_or(true);
+        if due {
+            return self.flush_pending_locked();
+        }
+        Ok(false)
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        let _operation = self
+            .operation_lock
+            .lock()
+            .map_err(|_| "profile hit operation is poisoned".to_string())?;
+        self.flush_pending_locked().map(|_| ())
+    }
+
+    fn close(&self) -> Result<(), String> {
+        let _operation = self
+            .operation_lock
+            .lock()
+            .map_err(|_| "profile hit operation is poisoned".to_string())?;
+        self.closed.store(true, Ordering::Release);
+        self.flush_pending_locked().map(|_| ())
+    }
+
+    fn matches_profile(&self, profile_path: &Path) -> bool {
+        self.path == profile_path
+    }
+
+    fn clear_target(
+        &self,
+        profile_path: &Path,
+        target_id: &str,
+        clear: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.matches_profile(profile_path) {
+            return clear();
+        }
+        let _operation = self
+            .operation_lock
+            .lock()
+            .map_err(|_| "profile hit operation is poisoned".to_string())?;
+        self.flush_pending_locked()?;
+        let result = clear();
+        if result.is_ok() {
+            if let Ok(mut pending) = self.pending.lock() {
+                pending.retain(|pending_id| pending_id != target_id);
+            }
+        }
+        result
+    }
+}
+
+impl Drop for ProfileHitSink {
+    fn drop(&mut self) {
+        let _ = self.flush_pending_locked();
     }
 }
 
@@ -1574,6 +1698,7 @@ pub fn run() {
         .expect("error while building tauri application");
     app.run(|app, event| {
         if matches!(event, tauri::RunEvent::Exit) {
+            let _ = app.state::<MonitorSessionState>().stop_for_exit();
             window_layout::flush(app);
         }
     });
@@ -1622,8 +1747,9 @@ mod tests {
         evidence::save_rgb_png,
         ocr::OcrSettings,
         profile::{
-            add_profile_template_frames_at, add_profile_template_pngs_at, clear_profile_targets_at,
-            profile_path, profile_watch_config_at, read_profile_at, record_profile_hits_at,
+            add_profile_template_frames_at, add_profile_template_pngs_at,
+            clear_profile_target_hit_count_at, clear_profile_targets_at, profile_path,
+            profile_watch_config_at, read_profile_at, record_profile_hits_at,
             remove_profile_target_at, reorder_profile_target_at, screenshots_dir,
             set_profile_target_enabled_at, templates_dir, toggle_all_profile_targets_at,
             ProfileTargetsEditResult, ProfileWatchConfigOptions,
@@ -1943,9 +2069,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let sink = ProfileHitSink {
-            path: profile.clone(),
-        };
+        let sink = ProfileHitSink::new(profile.clone());
 
         sink.record(&["a".to_string(), "b".to_string(), "a".to_string()])
             .unwrap();
@@ -1955,6 +2079,141 @@ mod tests {
         assert_eq!(stored["targets"][0]["hit_count"], json!(3));
         assert_eq!(stored["targets"][1]["hit_count"], json!(1));
         assert_eq!(stored["future"], json!(true));
+    }
+
+    #[test]
+    fn profile_hit_sink_flush_persists_hits_queued_inside_batch_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile.json");
+        fs::write(
+            &profile,
+            serde_json::to_string_pretty(&json!({
+                "targets": [{"id": "a", "hit_count": 0}, {"id": "b", "hit_count": 0}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sink = ProfileHitSink::new(profile.clone());
+
+        sink.record(&["a".to_string()]).unwrap();
+        sink.record(&["a".to_string(), "b".to_string()]).unwrap();
+        sink.record(&["b".to_string()]).unwrap();
+
+        let batched: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
+        assert_eq!(batched["targets"][0]["hit_count"], json!(1));
+        assert_eq!(batched["targets"][1]["hit_count"], json!(0));
+
+        sink.flush().unwrap();
+
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
+        assert_eq!(stored["targets"][0]["hit_count"], json!(2));
+        assert_eq!(stored["targets"][1]["hit_count"], json!(2));
+    }
+
+    #[test]
+    fn profile_hit_sink_clear_drops_queued_hits_after_reset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile.json");
+        fs::write(
+            &profile,
+            serde_json::to_string_pretty(&json!({
+                "targets": [{"id": "a", "hit_count": 0}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sink = ProfileHitSink::new(profile.clone());
+        sink.record(&["a".to_string()]).unwrap();
+        sink.record(&["a".to_string()]).unwrap();
+
+        let mut cleared = None;
+        sink.clear_target(&profile, "a", &mut || {
+            cleared = Some(
+                clear_profile_target_hit_count_at(&profile, "a").map_err(|err| err.to_string())?,
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(cleared.as_ref().is_some_and(|result| result.changed));
+        sink.flush().unwrap();
+
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
+        assert_eq!(stored["targets"][0]["hit_count"], json!(0));
+    }
+
+    #[test]
+    fn profile_hit_sink_idle_tick_flushes_pending_hits_when_due() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile.json");
+        fs::write(&profile, r#"{"targets":[{"id":"a","hit_count":0}]}"#).unwrap();
+        let sink = ProfileHitSink::new(profile.clone());
+        assert!(sink.record(&["a".to_string()]).unwrap());
+        assert!(!sink.record(&["a".to_string()]).unwrap());
+        assert!(!sink.record(&[]).unwrap());
+        let batched: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
+        assert_eq!(batched["targets"][0]["hit_count"], json!(1));
+
+        // A missing flush timestamp makes the next completed tick due.
+        *sink.last_flush.lock().unwrap() = None;
+        assert!(sink.record(&[]).unwrap());
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
+        assert_eq!(stored["targets"][0]["hit_count"], json!(2));
+    }
+
+    #[test]
+    fn profile_hit_sink_close_flushes_and_rejects_late_hits_after_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile.json");
+        fs::write(&profile, r#"{"targets":[{"id":"a","hit_count":0}]}"#).unwrap();
+        let sink = Arc::new(ProfileHitSink::new(profile.clone()));
+        sink.record(&["a".to_string()]).unwrap();
+        sink.record(&["a".to_string()]).unwrap();
+        let late_sink = Arc::clone(&sink);
+        let (release, resume) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            resume.recv().unwrap();
+            assert!(!late_sink.record(&["a".to_string()]).unwrap());
+            late_sink.flush().unwrap();
+        });
+
+        sink.close().unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
+        assert_eq!(stored["targets"][0]["hit_count"], json!(2));
+        clear_profile_target_hit_count_at(&profile, "a").unwrap();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        drop(sink);
+
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
+        assert_eq!(stored["targets"][0]["hit_count"], json!(0));
+    }
+
+    #[test]
+    fn profile_hit_sink_failed_close_keeps_queued_hits_for_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile.json");
+        fs::write(&profile, r#"{"targets":[{"id":"a","hit_count":0}]}"#).unwrap();
+        let sink = ProfileHitSink::new(profile.clone());
+        sink.record(&["a".to_string()]).unwrap();
+        sink.record(&["a".to_string()]).unwrap();
+        let before_failure = fs::read_to_string(&profile).unwrap();
+        fs::write(&profile, "invalid json").unwrap();
+
+        assert!(sink.close().is_err());
+        assert!(!sink.record(&["a".to_string()]).unwrap());
+        fs::write(&profile, before_failure).unwrap();
+        sink.close().unwrap();
+        sink.close().unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
+        assert_eq!(stored["targets"][0]["hit_count"], json!(2));
     }
 
     #[test]
@@ -2594,9 +2853,7 @@ mod tests {
                     window_apps: Vec::new(),
                 },
                 AlarmBeepState::default(),
-                Some(Arc::new(ProfileHitSink {
-                    path: profile.clone(),
-                })),
+                Some(Arc::new(ProfileHitSink::new(profile.clone()))),
                 Arc::new(TestEventSink),
             )
             .unwrap();

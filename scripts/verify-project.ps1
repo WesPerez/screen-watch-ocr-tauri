@@ -23,10 +23,10 @@ $ReleaseSingleDir = Join-Path $ProjectRootPath "release-single"
 $ReleaseSingleExe = Join-Path $ReleaseSingleDir "ScreenWatchOCRTauri.exe"
 $expectedDeliveryExe = ""
 
-$MinimumRustCoreTests = 139
-$MinimumTauriTests = 112
+$MinimumRustCoreTests = 143
+$MinimumTauriTests = 118
 $MinimumOcrFeatureTests = 28
-$MinimumFrontendTests = 105
+$MinimumFrontendTests = 106
 $MaxTauriLiteExeBytes = 15728640
 
 $desktopSmokeGates = @(

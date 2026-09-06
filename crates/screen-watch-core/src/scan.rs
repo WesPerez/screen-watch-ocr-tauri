@@ -6,6 +6,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
 };
@@ -28,6 +29,21 @@ pub struct ScanEngine {
     cooldown: AlertCooldown,
     evidence_cooldown: AlertCooldown,
     ocr_backend: Box<dyn OcrBackend>,
+    cached_matches: VecDeque<CachedFrameMatches>,
+    cached_frame_bytes: usize,
+}
+
+const MAX_SCAN_CACHE_ENTRIES: usize = 8;
+const MAX_SCAN_CACHE_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SCAN_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct CachedFrameMatches {
+    region: String,
+    frame: RgbFrame,
+    width: u32,
+    height: u32,
+    matches: Vec<Match>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -68,6 +84,8 @@ impl ScanEngine {
             cooldown: AlertCooldown::new(),
             evidence_cooldown: AlertCooldown::new(),
             ocr_backend,
+            cached_matches: VecDeque::new(),
+            cached_frame_bytes: 0,
         })
     }
 
@@ -79,12 +97,105 @@ impl ScanEngine {
         time_text: &str,
         stamp: &str,
     ) -> Result<ScanFrameResult, ScanError> {
-        let matches = if self.config.has_ocr_targets() {
-            let rows = self.ocr_backend.recognize(frame)?;
-            self.detector.run_with_ocr_rows(frame, &rows)
+        let matches = self.detect_frame(frame)?;
+        self.finish_scan(region, frame, matches, now_seconds, time_text, stamp)
+    }
+
+    pub fn scan_region_frame_cached(
+        &mut self,
+        region: &str,
+        frame: &RgbFrame,
+        now_seconds: f64,
+        time_text: &str,
+        stamp: &str,
+    ) -> Result<ScanFrameResult, ScanError> {
+        let matches = if self.detector.has_expensive_targets() {
+            self.cached_detection(region, frame)?
         } else {
-            self.detector.run(frame)
+            self.detect_frame(frame)?
         };
+        self.finish_scan(region, frame, matches, now_seconds, time_text, stamp)
+    }
+
+    fn detect_frame(&mut self, frame: &RgbFrame) -> Result<Vec<Match>, ScanError> {
+        if self.config.has_ocr_targets() {
+            let rows = self.ocr_backend.recognize(frame)?;
+            Ok(self.detector.run_with_ocr_rows(frame, &rows))
+        } else {
+            Ok(self.detector.run(frame))
+        }
+    }
+
+    fn cached_detection(
+        &mut self,
+        region: &str,
+        frame: &RgbFrame,
+    ) -> Result<Vec<Match>, ScanError> {
+        if let Some(index) = self.cached_matches.iter().position(|cached| {
+            cached.region == region
+                && cached.width == frame.width
+                && cached.height == frame.height
+                && cached.frame.pixels == frame.pixels
+        }) {
+            let cached = self
+                .cached_matches
+                .remove(index)
+                .expect("cache index exists");
+            let matches = cached.matches.clone();
+            self.cached_matches.push_front(cached);
+            return Ok(matches);
+        }
+        let matches = self.detect_frame(frame)?;
+        let bytes = frame.pixels.len();
+        if bytes <= MAX_SCAN_CACHE_FRAME_BYTES {
+            if let Some(index) = self
+                .cached_matches
+                .iter()
+                .position(|cached| cached.region == region)
+            {
+                if let Some(old) = self.cached_matches.remove(index) {
+                    self.cached_frame_bytes = self
+                        .cached_frame_bytes
+                        .saturating_sub(old.frame.pixels.len());
+                }
+            }
+            while self.cached_matches.len() >= MAX_SCAN_CACHE_ENTRIES {
+                if let Some(old) = self.cached_matches.pop_back() {
+                    self.cached_frame_bytes = self
+                        .cached_frame_bytes
+                        .saturating_sub(old.frame.pixels.len());
+                }
+            }
+            while self.cached_frame_bytes.saturating_add(bytes) > MAX_SCAN_CACHE_BYTES {
+                if let Some(old) = self.cached_matches.pop_back() {
+                    self.cached_frame_bytes = self
+                        .cached_frame_bytes
+                        .saturating_sub(old.frame.pixels.len());
+                } else {
+                    break;
+                }
+            }
+            self.cached_matches.push_front(CachedFrameMatches {
+                region: region.to_string(),
+                frame: frame.clone(),
+                width: frame.width,
+                height: frame.height,
+                matches: matches.clone(),
+            });
+            self.cached_frame_bytes = self.cached_frame_bytes.saturating_add(bytes);
+        }
+        Ok(matches)
+    }
+
+    fn finish_scan(
+        &mut self,
+        region: &str,
+        frame: &RgbFrame,
+        matches: Vec<Match>,
+        now_seconds: f64,
+        time_text: &str,
+        stamp: &str,
+    ) -> Result<ScanFrameResult, ScanError> {
         let mut alerted_matches = Vec::new();
         for item in &matches {
             if self.cooldown.allow(
@@ -149,7 +260,13 @@ mod tests {
         },
     };
     use serde_json::{json, Map};
-    use std::fs;
+    use std::{
+        fs,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
 
     #[test]
     fn scan_region_frame_detects_matches_and_writes_evidence_after_cooldown() {
@@ -419,6 +536,115 @@ mod tests {
     }
 
     #[test]
+    fn cached_monitor_scan_reuses_detection_for_identical_frame() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let config = WatchConfig::from_json_str(
+            r#"{
+              "cooldown_seconds": 0,
+              "alarm": {"save_dir":"screenshots", "jsonl":"alerts.jsonl"},
+              "targets": [{"kind":"ocr_text", "id":"ready-id", "name":"ready", "text":"READY"}]
+            }"#,
+        )
+        .unwrap();
+        let backend = CountingOcrBackend {
+            calls: Arc::clone(&calls),
+            rows: vec![OcrTextRow {
+                text: "READY".to_string(),
+                score: 1.0,
+                box_points: None,
+            }],
+        };
+        let mut engine =
+            ScanEngine::new_with_ocr_backend(config, tmp.path(), tmp.path(), Box::new(backend))
+                .unwrap();
+        let frame = frame_with_pixels(&[]);
+        engine
+            .scan_region_frame_cached("monitor", &frame, 1.0, "t1", "one")
+            .unwrap();
+        engine
+            .scan_region_frame_cached("monitor", &frame, 2.0, "t2", "two")
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cached_monitor_scan_redetects_changed_frame_and_separate_regions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let config = WatchConfig::from_json_str(
+            r#"{
+              "cooldown_seconds": 0,
+              "alarm": {"save_dir":"screenshots", "jsonl":"alerts.jsonl"},
+              "targets": [{"kind":"ocr_text", "id":"ready-id", "name":"ready", "text":"READY"}]
+            }"#,
+        )
+        .unwrap();
+        let backend = CountingOcrBackend {
+            calls: Arc::clone(&calls),
+            rows: vec![OcrTextRow {
+                text: "READY".to_string(),
+                score: 1.0,
+                box_points: None,
+            }],
+        };
+        let mut engine =
+            ScanEngine::new_with_ocr_backend(config, tmp.path(), tmp.path(), Box::new(backend))
+                .unwrap();
+        let first = frame_with_pixels(&[]);
+        let second = frame_with_pixels(&[(1, 1, [255, 255, 255])]);
+
+        engine
+            .scan_region_frame_cached("monitor", &first, 1.0, "t1", "one")
+            .unwrap();
+        engine
+            .scan_region_frame_cached("monitor", &second, 2.0, "t2", "two")
+            .unwrap();
+        engine
+            .scan_region_frame_cached("window", &first, 3.0, "t3", "three")
+            .unwrap();
+        engine
+            .scan_region_frame_cached("monitor", &first, 4.0, "t4", "four")
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn cached_monitor_scan_caches_1440p_frames_within_total_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let config = WatchConfig::from_json_str(
+            r#"{"targets":[{"kind":"ocr_text","name":"ready","text":"READY"}]}"#,
+        )
+        .unwrap();
+        let backend = CountingOcrBackend {
+            calls: Arc::clone(&calls),
+            rows: Vec::new(),
+        };
+        let mut engine =
+            ScanEngine::new_with_ocr_backend(config, tmp.path(), tmp.path(), Box::new(backend))
+                .unwrap();
+        let frame = RgbFrame::new(2560, 1440, vec![0; 2560 * 1440 * 3]).unwrap();
+        for index in 0..8 {
+            let region = format!("monitor-{index}");
+            engine
+                .scan_region_frame_cached(&region, &frame, 1.0, "t1", "one")
+                .unwrap();
+            engine
+                .scan_region_frame_cached(&region, &frame, 2.0, "t2", "two")
+                .unwrap();
+            assert!(engine.cached_frame_bytes <= super::MAX_SCAN_CACHE_BYTES);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 8);
+        engine
+            .scan_region_frame_cached("monitor-0", &frame, 3.0, "t3", "three")
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 9);
+    }
+
+    #[test]
     fn profile_watch_config_scans_scaled_template_through_engine() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("ScreenWatchOCR");
@@ -567,6 +793,19 @@ mod tests {
 
     impl OcrBackend for FixedOcrBackend {
         fn recognize(&mut self, _frame: &RgbFrame) -> Result<Vec<OcrTextRow>, OcrError> {
+            Ok(self.rows.clone())
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountingOcrBackend {
+        calls: Arc<AtomicUsize>,
+        rows: Vec<OcrTextRow>,
+    }
+
+    impl OcrBackend for CountingOcrBackend {
+        fn recognize(&mut self, _frame: &RgbFrame) -> Result<Vec<OcrTextRow>, OcrError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.rows.clone())
         }
     }

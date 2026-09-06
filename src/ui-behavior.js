@@ -778,6 +778,8 @@ export function monitoringEventTransition(payload = {}, state = {}) {
   );
   const tickError = payload?.tickError ?? payload?.tick_error;
   const tickHasHits = kind === "tick" && tickHitCount > 0;
+  const profileHitsFlushed =
+    payload?.profileHitsFlushed ?? payload?.profile_hits_flushed;
   const stopped = kind === "stopped" || snapshotRunning === false;
   const eventIsRunning =
     kind === "started" || kind === "tick" || snapshotRunning === true;
@@ -791,7 +793,10 @@ export function monitoringEventTransition(payload = {}, state = {}) {
     nextProfileMonitoringActive: stopped
       ? false
       : Boolean(state.profileMonitoringActive),
-    shouldRefreshProfile: Boolean(state.profileMonitoringActive && tickHasHits),
+    shouldRefreshProfile: Boolean(
+      state.profileMonitoringActive &&
+        (stopped || (profileHitsFlushed ?? tickHasHits)),
+    ),
     snapshot,
     statusText: monitoringStatusText(snapshot, {
       tickError,

@@ -50,6 +50,7 @@ const REFINE_MARGIN: u32 = 16;
 const EXACT_GRAY_MAX_POSITIONS: u64 = 100_000;
 const EXACT_INDEX_MAX_BUCKET_POSITIONS: usize = 250_000;
 const PERFECT_SCORE_THRESHOLD: f32 = 1.0 - 1e-6;
+const MAX_PREPARED_SCALE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum DetectError {
@@ -72,6 +73,26 @@ pub struct RgbFrame {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+}
+
+fn scaled_gray_frame_bytes(template: &GrayFrame, scale: f64) -> Option<usize> {
+    let (width, height) = scaled_dimensions(template.width, template.height, scale)?;
+    usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(std::mem::size_of::<f32>())
+}
+
+fn scaled_dimensions(width: u32, height: u32, scale: f64) -> Option<(u32, u32)> {
+    if !scale.is_finite() || scale <= 0.0 || width == 0 || height == 0 {
+        return None;
+    }
+    let scaled_width = f64::from(width) * scale;
+    let scaled_height = f64::from(height) * scale;
+    if scaled_width > f64::from(u32::MAX) || scaled_height > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(((scaled_width as u32).max(1), (scaled_height as u32).max(1)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -115,6 +136,19 @@ struct GrayFrame {
     width: u32,
     height: u32,
     pixels: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PreparedTemplateScale {
+    scale: f64,
+    /// Pre-resized grayscale template. `None` means the scan resolves it on
+    /// demand: the base template itself for the identity scale, otherwise a
+    /// per-scan resize because the prepared-scale memory budget was reached.
+    frame: Option<GrayFrame>,
+}
+
+fn is_identity_scale(scale: f64) -> bool {
+    (scale - 1.0).abs() < f64::EPSILON
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -272,7 +306,7 @@ enum PreparedTarget {
         name: String,
         id: Option<String>,
         threshold: f32,
-        scales: Vec<f64>,
+        scales: Vec<PreparedTemplateScale>,
         template: GrayFrame,
     },
     OcrText {
@@ -407,6 +441,7 @@ impl PreparedDetector {
         config.validate()?;
         let base_dir = base_dir.as_ref();
         let mut targets = Vec::with_capacity(config.targets.len());
+        let mut prepared_scale_bytes = 0usize;
         for target in &config.targets {
             let prepared = match target {
                 TargetConfig::Pixel {
@@ -435,12 +470,34 @@ impl PreparedDetector {
                 } => {
                     let path = resolve_path(base_dir, path);
                     let template = RgbFrame::from_image_path(&path)?;
+                    let template = GrayFrame::from_rgb(&template);
+                    let scales = parse_scales(scales)?
+                        .into_iter()
+                        .map(|scale| {
+                            if is_identity_scale(scale) {
+                                return PreparedTemplateScale { scale, frame: None };
+                            }
+                            let frame = scaled_gray_frame_bytes(&template, scale)
+                                .filter(|bytes| {
+                                    prepared_scale_bytes
+                                        .checked_add(*bytes)
+                                        .is_some_and(|total| total <= MAX_PREPARED_SCALE_BYTES)
+                                })
+                                .and_then(|bytes| {
+                                    let frame = template.resize_by(scale)?;
+                                    prepared_scale_bytes =
+                                        prepared_scale_bytes.saturating_add(bytes);
+                                    Some(frame)
+                                });
+                            PreparedTemplateScale { scale, frame }
+                        })
+                        .collect::<Vec<_>>();
                     PreparedTarget::Template {
                         name: name.clone(),
                         id: id.clone(),
                         threshold: *threshold,
-                        scales: parse_scales(scales)?,
-                        template: GrayFrame::from_rgb(&template),
+                        scales,
+                        template,
                     }
                 }
                 TargetConfig::OcrText {
@@ -559,6 +616,15 @@ impl PreparedDetector {
     pub fn template_worker_limit(&self) -> usize {
         self.template_workers
     }
+
+    pub fn has_expensive_targets(&self) -> bool {
+        self.targets.iter().any(|target| {
+            matches!(
+                target,
+                PreparedTarget::Template { .. } | PreparedTarget::OcrText { .. }
+            )
+        })
+    }
 }
 
 pub fn detect_targets(frame: &RgbFrame, targets: &[TargetConfig]) -> Vec<Match> {
@@ -650,12 +716,19 @@ pub fn detect_ocr_text(
         needle.to_lowercase()
     };
     for row in rows {
-        let haystack = if case_sensitive {
-            row.text.clone()
+        if row
+            .score
+            .partial_cmp(&min_score)
+            .is_none_or(|order| order.is_lt())
+        {
+            continue;
+        }
+        let matched = if case_sensitive {
+            row.text.contains(&wanted)
         } else {
-            row.text.to_lowercase()
+            row.text.to_lowercase().contains(&wanted)
         };
-        if row.score >= min_score && haystack.contains(&wanted) {
+        if matched {
             return Some(Match {
                 target: name.to_string(),
                 target_id: id.unwrap_or(name).to_string(),
@@ -881,7 +954,7 @@ fn detect_prepared_template(
     };
     let trace = std::env::var_os("SCREENWATCH_TEMPLATE_TRACE").is_some();
     let started = trace.then(Instant::now);
-    let hit = find_template_scaled_with_cache(
+    let hit = find_prepared_template_scaled_with_cache(
         frame_cache,
         template,
         scales,
@@ -911,6 +984,50 @@ fn detect_prepared_template(
         scale: Some(hit.scale),
         text: None,
     })
+}
+
+fn find_prepared_template_scaled_with_cache(
+    frame_cache: &GrayFrameCache,
+    base_template: &GrayFrame,
+    scales: &[PreparedTemplateScale],
+    threshold: Option<f32>,
+    exact_index: Option<&ExactGrayIndex>,
+) -> Option<TemplateMatch> {
+    let mut best: Option<TemplateMatch> = None;
+    for prepared in scales {
+        let owned_template;
+        let scaled_template = match &prepared.frame {
+            Some(frame) => frame,
+            None if is_identity_scale(prepared.scale) => base_template,
+            None => {
+                owned_template = base_template.resize_by(prepared.scale)?;
+                &owned_template
+            }
+        };
+        if is_identity_scale(prepared.scale) {
+            if let Some(hit) =
+                exact_index.and_then(|index| index.find(frame_cache.full(), scaled_template))
+            {
+                return Some(hit);
+            }
+        }
+        let hit = find_template_best_gray_adaptive(frame_cache, scaled_template, threshold).map(
+            |mut hit| {
+                hit.scale = (prepared.scale * 1_000_000.0).round() / 1_000_000.0;
+                hit
+            },
+        );
+        if let Some(hit) = hit {
+            if best
+                .as_ref()
+                .map(|current| hit.score > current.score)
+                .unwrap_or(true)
+            {
+                best = Some(hit);
+            }
+        }
+    }
+    best
 }
 
 fn find_template_best_gray_adaptive(
@@ -1220,7 +1337,7 @@ impl ExactGrayIndex {
             };
             if !scales
                 .iter()
-                .any(|scale| (*scale - 1.0).abs() < f64::EPSILON)
+                .any(|scale| (scale.scale - 1.0).abs() < f64::EPSILON)
                 || !should_try_exact_gray(frame, template)
             {
                 continue;
@@ -1510,12 +1627,11 @@ impl GrayFrame {
     }
 
     fn resize_by(&self, scale: f64) -> Option<Self> {
-        if scale <= 0.0 || self.width == 0 || self.height == 0 {
-            return None;
-        }
-        let width = ((f64::from(self.width) * scale) as u32).max(1);
-        let height = ((f64::from(self.height) * scale) as u32).max(1);
-        let mut pixels = vec![0.0; width as usize * height as usize];
+        let (width, height) = scaled_dimensions(self.width, self.height, scale)?;
+        let pixel_count = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?;
+        let mut pixels = vec![0.0; pixel_count];
         for y in 0..height {
             for x in 0..width {
                 let src_x = ((f64::from(x) / scale).floor() as u32).min(self.width - 1);
@@ -2059,7 +2175,10 @@ mod tests {
 
     #[test]
     fn ocr_text_detection_respects_min_score_and_case_sensitive_flag() {
-        let rows = vec![ocr_row("ALERT", 0.7, None)];
+        let rows = vec![
+            ocr_row("ALERT", f32::NAN, None),
+            ocr_row("ALERT", 0.7, None),
+        ];
         let config = WatchConfig::from_json_str(
             r#"{
               "targets": [
@@ -2081,6 +2200,7 @@ mod tests {
             vec!["case-hit"]
         );
         assert_eq!(matches[0].box_xyxy, [0, 0, 0, 0]);
+        assert_eq!(matches[0].score, 0.7);
     }
 
     #[test]

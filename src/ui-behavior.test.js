@@ -1298,7 +1298,32 @@ test("monitoring event transition handles stopped and snake-case tick errors", (
   );
   assert.equal(stopped.nextMonitoringActive, false);
   assert.equal(stopped.nextProfileMonitoringActive, false);
+  assert.equal(stopped.shouldRefreshProfile, true);
   assert.equal(stopped.statusText, "Ready");
+});
+
+test("monitoring event transition refreshes persisted batches on idle ticks", () => {
+  const state = { profileMonitoringActive: true };
+  const queued = monitoringEventTransition(
+    { kind: "tick", tickHitCount: 2, profileHitsFlushed: false },
+    state,
+  );
+  assert.equal(queued.shouldRefreshProfile, false);
+  const flushed = monitoringEventTransition(
+    { kind: "tick", tickHitCount: 0, profileHitsFlushed: true },
+    state,
+  );
+  assert.equal(flushed.shouldRefreshProfile, true);
+  const idle = monitoringEventTransition(
+    { kind: "tick", tickHitCount: 0, profileHitsFlushed: false },
+    state,
+  );
+  assert.equal(idle.shouldRefreshProfile, false);
+  const generic = monitoringEventTransition(
+    { kind: "tick", profile_hits_flushed: true },
+    { profileMonitoringActive: false },
+  );
+  assert.equal(generic.shouldRefreshProfile, false);
 });
 
 test("monitoring event transition keeps generic monitoring active without refreshing profile", () => {

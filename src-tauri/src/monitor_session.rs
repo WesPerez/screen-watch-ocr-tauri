@@ -16,7 +16,7 @@ use screen_watch_core::{
 use serde::Serialize;
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -31,6 +31,7 @@ const OVERRUN_IDLE_FLOOR: Duration = Duration::from_millis(250);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const STOP_JOIN_GRACE: Duration = Duration::from_millis(75);
 const START_STOP_JOIN_GRACE: Duration = Duration::from_millis(1200);
+const EXIT_JOIN_GRACE: Duration = Duration::from_secs(5);
 const WINDOW_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 pub const MONITOR_SESSION_EVENT: &str = "screen-watch://monitor-session";
 
@@ -73,6 +74,7 @@ pub struct MonitorSessionEvent {
     pub tick_hit_count: u64,
     pub tick_scan_ms: u64,
     pub tick_error: Option<String>,
+    pub profile_hits_flushed: bool,
 }
 
 pub trait MonitorSessionEventSink: Send + Sync + 'static {
@@ -80,14 +82,46 @@ pub trait MonitorSessionEventSink: Send + Sync + 'static {
 }
 
 pub trait MonitorSessionHitSink: Send + Sync + 'static {
-    fn record(&self, target_ids: &[String]) -> Result<(), String>;
+    /// Returns whether this tick persisted profile hit counts.
+    fn record(&self, target_ids: &[String]) -> Result<bool, String>;
+
+    fn close(&self) -> Result<(), String>;
+
+    fn flush(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn matches_profile(&self, _profile_path: &Path) -> bool {
+        false
+    }
+
+    fn clear_target(
+        &self,
+        _profile_path: &Path,
+        _target_id: &str,
+        clear: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        clear()
+    }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MonitorSessionState {
     worker: Mutex<Option<MonitorWorker>>,
     snapshot: Arc<Mutex<MonitorSessionSnapshot>>,
     active_generation: Arc<AtomicU64>,
+    hit_sink: Mutex<Option<Arc<dyn MonitorSessionHitSink>>>,
+}
+
+impl std::fmt::Debug for MonitorSessionState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MonitorSessionState")
+            .field("worker", &self.worker)
+            .field("snapshot", &self.snapshot)
+            .field("active_generation", &self.active_generation)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -183,6 +217,10 @@ impl MonitorSessionState {
         let active_generation = Arc::clone(&self.active_generation);
         let generation = active_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let thread_stop = Arc::clone(&stop);
+        *self
+            .hit_sink
+            .lock()
+            .map_err(|_| "monitor session hit sink is poisoned".to_string())? = hit_sink.clone();
         let started_at = clock_now().time_text;
         let initial = MonitorSessionSnapshot {
             generation,
@@ -245,6 +283,29 @@ impl MonitorSessionState {
         self.snapshot()
     }
 
+    pub fn stop_for_exit(&self) -> Result<MonitorSessionSnapshot, String> {
+        self.request_stop_current_worker(EXIT_JOIN_GRACE, true)?;
+        self.snapshot()
+    }
+
+    pub fn clear_profile_target_hit_count(
+        &self,
+        profile_path: &Path,
+        target_id: &str,
+        mut clear: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let hit_sink = self
+            .hit_sink
+            .lock()
+            .map_err(|_| "monitor session hit sink is poisoned".to_string())?
+            .clone();
+        if let Some(hit_sink) = hit_sink.filter(|sink| sink.matches_profile(profile_path)) {
+            hit_sink.clear_target(profile_path, target_id, &mut clear)
+        } else {
+            clear()
+        }
+    }
+
     pub fn snapshot(&self) -> Result<MonitorSessionSnapshot, String> {
         self.reap_finished_worker()?;
         self.snapshot
@@ -263,9 +324,23 @@ impl MonitorSessionState {
             .lock()
             .map_err(|_| "monitor session worker is poisoned".to_string())?
             .take();
+        if let Some(worker) = &worker {
+            worker.stop.store(true, Ordering::SeqCst);
+        }
+        let hit_sink = self
+            .hit_sink
+            .lock()
+            .map_err(|_| "monitor session hit sink is poisoned".to_string())?
+            .clone();
+        let close_result = hit_sink.as_ref().map_or(Ok(()), |sink| sink.close());
+        if close_result.is_ok() {
+            self.hit_sink
+                .lock()
+                .map_err(|_| "monitor session hit sink is poisoned".to_string())?
+                .take();
+        }
         let mut still_stopping = false;
         if let Some(worker) = worker {
-            worker.stop.store(true, Ordering::SeqCst);
             if let Some(worker) = join_worker_if_finished(worker, join_grace)? {
                 still_stopping = true;
                 if retain_stopping_worker {
@@ -278,7 +353,7 @@ impl MonitorSessionState {
             }
         }
         mark_stopped(&self.snapshot)?;
-        Ok(still_stopping)
+        close_result.map(|_| still_stopping)
     }
 
     fn reap_finished_worker(&self) -> Result<(), String> {
@@ -301,6 +376,7 @@ impl MonitorSessionState {
                     .handle
                     .join()
                     .map_err(|_| "monitor session thread panicked".to_string())?;
+                // Keep a failed final flush available for the next stop/start retry.
                 mark_stopped_if_active(&self.snapshot, &self.active_generation, generation)?;
             }
         }
@@ -395,18 +471,20 @@ fn monitor_loop(
         if stop.load(Ordering::SeqCst) || active_generation.load(Ordering::SeqCst) != generation {
             break;
         }
-        if tick_hits > 0 {
-            if let Some(hit_sink) = &hit_sink {
-                if let Err(err) = hit_sink.record(&tick_target_ids) {
-                    tick_error = Some(err);
-                }
+        let mut profile_hits_flushed = false;
+        if let Some(hit_sink) = &hit_sink {
+            match hit_sink.record(&tick_target_ids) {
+                Ok(flushed) => profile_hits_flushed = flushed,
+                Err(err) => tick_error = Some(err),
             }
+        }
+        if tick_hits > 0 {
             beeper.start_for_alarm(engine.alarm_config());
         }
         let tick_scan_ms = duration_ms(tick_started.elapsed());
         let busy_active = busy_probe.is_active();
         let tick_poll_interval = effective_poll_interval(poll_interval, &busy_policy, busy_active);
-        if let Some(event) = record_monitor_tick(
+        if let Some(mut event) = record_monitor_tick(
             &snapshot,
             &active_generation,
             generation,
@@ -421,6 +499,7 @@ fn monitor_loop(
                 error: tick_error,
             },
         ) {
+            event.profile_hits_flushed = profile_hits_flushed;
             event_sink.emit(event);
         }
         sleep_interruptibly(
@@ -433,8 +512,28 @@ fn monitor_loop(
             &stop,
         );
     }
+    if let Some(hit_sink) = &hit_sink {
+        if let Err(err) = hit_sink.flush() {
+            record_monitor_error(&snapshot, &active_generation, generation, err);
+        }
+    }
     if let Ok(Some(snapshot)) = mark_stopped_if_active(&snapshot, &active_generation, generation) {
         event_sink.emit(stopped_event(snapshot));
+    }
+}
+
+fn record_monitor_error(
+    snapshot: &Arc<Mutex<MonitorSessionSnapshot>>,
+    active_generation: &AtomicU64,
+    generation: u64,
+    error: String,
+) {
+    if active_generation.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    if let Ok(mut status) = snapshot.lock() {
+        status.error_count = status.error_count.saturating_add(1);
+        status.last_error = Some(error);
     }
 }
 
@@ -534,7 +633,7 @@ fn scan_one_region(
     })
     .map_err(|err| err.to_string())?;
     engine
-        .scan_region_frame(
+        .scan_region_frame_cached(
             &region.name,
             &frame,
             clock.now_seconds,
@@ -561,7 +660,7 @@ fn scan_one_window(
     let name = window_source_name(window);
     let stamp = format!("{}-window-{}", clock.stamp, safe_name(&name));
     engine
-        .scan_region_frame(&name, &frame, clock.now_seconds, &clock.time_text, &stamp)
+        .scan_region_frame_cached(&name, &frame, clock.now_seconds, &clock.time_text, &stamp)
         .map(Some)
         .map_err(|err| err.to_string())
 }
@@ -612,6 +711,7 @@ fn started_event(snapshot: MonitorSessionSnapshot) -> MonitorSessionEvent {
         tick_hit_count: 0,
         tick_scan_ms: 0,
         tick_error: None,
+        profile_hits_flushed: false,
     }
 }
 
@@ -623,6 +723,7 @@ fn stopped_event(snapshot: MonitorSessionSnapshot) -> MonitorSessionEvent {
         tick_hit_count: 0,
         tick_scan_ms: 0,
         tick_error: None,
+        profile_hits_flushed: false,
     }
 }
 
@@ -672,6 +773,7 @@ fn record_monitor_tick(
         tick_hit_count: tick_hits,
         tick_scan_ms,
         tick_error,
+        profile_hits_flushed: false,
     })
 }
 
@@ -873,6 +975,53 @@ mod tests {
     }
 
     #[test]
+    fn reaping_stopped_worker_preserves_failed_hit_flush_for_retry() {
+        use super::MonitorSessionHitSink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile.json");
+        fs::write(&profile, r#"{"targets":[{"id":"a","hit_count":0}]}"#).unwrap();
+        let sink = Arc::new(crate::ProfileHitSink::new(profile.clone()));
+        sink.record(&["a".to_string()]).unwrap();
+        sink.record(&["a".to_string()]).unwrap();
+        let before_failure = fs::read_to_string(&profile).unwrap();
+        fs::write(&profile, "invalid json").unwrap();
+        let worker_sink = Arc::clone(&sink);
+        let (finish, resume) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            resume.recv().unwrap();
+            assert!(worker_sink.flush().is_err());
+        });
+        let session = MonitorSessionState {
+            worker: Mutex::new(Some(MonitorWorker {
+                stop: Arc::new(AtomicBool::new(false)),
+                handle,
+                generation: 1,
+            })),
+            hit_sink: Mutex::new(Some(sink)),
+            active_generation: Arc::new(AtomicU64::new(1)),
+            ..MonitorSessionState::default()
+        };
+
+        assert!(session.stop().is_err());
+        finish.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.worker.lock().unwrap().is_some() && Instant::now() < deadline {
+            session.snapshot().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.worker.lock().unwrap().is_none());
+        assert!(session.hit_sink.lock().unwrap().is_some());
+
+        fs::write(&profile, before_failure).unwrap();
+        session.stop().unwrap();
+        assert!(session.hit_sink.lock().unwrap().is_none());
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
+        assert_eq!(stored["targets"][0]["hit_count"], serde_json::json!(2));
+    }
+
+    #[test]
     fn stop_keeps_slow_stopping_worker_for_later_reap() {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -894,6 +1043,7 @@ mod tests {
                 ..MonitorSessionSnapshot::default()
             })),
             active_generation: Arc::new(AtomicU64::new(1)),
+            hit_sink: Mutex::new(None),
         };
 
         let started = Instant::now();
@@ -935,6 +1085,7 @@ mod tests {
                 ..MonitorSessionSnapshot::default()
             })),
             active_generation: Arc::new(AtomicU64::new(1)),
+            hit_sink: Mutex::new(None),
         };
         let config = screen_watch_core::config::WatchConfig::from_json_str(
             r#"{"targets":[{"kind":"pixel","name":"p","x":0,"y":0,"rgb":[0,0,0]}]}"#,

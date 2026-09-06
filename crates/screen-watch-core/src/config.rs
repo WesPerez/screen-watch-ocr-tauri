@@ -239,10 +239,20 @@ pub fn parse_scales(spec: &ScaleSpec) -> Result<Vec<f64>, ConfigError> {
     collect_scales(spec, &mut values)?;
     let mut out = Vec::new();
     for value in values {
+        if !value.is_finite() {
+            return Err(ConfigError::InvalidScale(value.to_string()));
+        }
         if value <= 0.0 {
             return Err(ConfigError::NonPositiveScale);
         }
-        let key = (value * 1_000_000.0).round() / 1_000_000.0;
+        let scaled = value * 1_000_000.0;
+        if !scaled.is_finite() {
+            return Err(ConfigError::InvalidScale(value.to_string()));
+        }
+        let key = scaled.round() / 1_000_000.0;
+        if !key.is_finite() || key <= 0.0 {
+            return Err(ConfigError::InvalidScale(value.to_string()));
+        }
         if !out
             .iter()
             .any(|old: &f64| (*old - key).abs() < f64::EPSILON)
@@ -301,6 +311,9 @@ fn collect_scale_token(token: &str, values: &mut Vec<f64>) -> Result<(), ConfigE
     let end = end_text
         .parse::<f64>()
         .map_err(|_| ConfigError::InvalidScale(token.to_string()))?;
+    if !start.is_finite() || !end.is_finite() {
+        return Err(ConfigError::InvalidScale(token.to_string()));
+    }
     if start <= 0.0 || end <= 0.0 {
         return Err(ConfigError::NonPositiveScale);
     }
@@ -318,6 +331,9 @@ fn scale_range(start: f64, end: f64, step_text: &str) -> Result<Vec<f64>, Config
     let mut step = raw_step
         .parse::<f64>()
         .map_err(|_| ConfigError::InvalidScale(step_text.to_string()))?;
+    if !step.is_finite() {
+        return Err(ConfigError::InvalidScale(step_text.to_string()));
+    }
     if step <= 0.0 {
         return Err(ConfigError::NonPositiveScale);
     }
@@ -325,6 +341,9 @@ fn scale_range(start: f64, end: f64, step_text: &str) -> Result<Vec<f64>, Config
     let mut values = Vec::new();
     if percent {
         let factor = 1.0 + step / 100.0;
+        if !factor.is_finite() || factor <= 1.0 {
+            return Err(ConfigError::InvalidScale(step_text.to_string()));
+        }
         let mut current = start;
         if start <= end {
             while current <= end * 1.0000001 {
@@ -366,6 +385,9 @@ fn scale_range(start: f64, end: f64, step_text: &str) -> Result<Vec<f64>, Config
 }
 
 fn push_scale(values: &mut Vec<f64>, value: f64) -> Result<(), ConfigError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(ConfigError::InvalidScale(value.to_string()));
+    }
     values.push(value);
     if values.len() > MAX_SCALE_COUNT {
         return Err(ConfigError::TooManyScales);
@@ -523,6 +545,22 @@ mod tests {
             parse_scales(&ScaleSpec::Text("0.1-0.13:10%".to_string())).unwrap(),
             vec![0.1, 0.11, 0.121, 0.13]
         );
+    }
+
+    #[test]
+    fn rejects_non_finite_or_unrepresentable_normalized_scales() {
+        assert!(matches!(
+            parse_scales(&ScaleSpec::Number(f64::INFINITY)),
+            Err(ConfigError::InvalidScale(_))
+        ));
+        assert!(matches!(
+            parse_scales(&ScaleSpec::Number(1e308)),
+            Err(ConfigError::InvalidScale(_))
+        ));
+        assert!(matches!(
+            parse_scales(&ScaleSpec::Text("1-2:1e-20%".to_string())),
+            Err(ConfigError::InvalidScale(_))
+        ));
     }
 
     #[test]
