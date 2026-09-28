@@ -342,6 +342,71 @@ export function sourcePreviewCardPresentation(outcome = {}) {
   );
 }
 
+// A hit-count flush must not rebuild images, drag state, or source controls.
+export function profileTargetsHaveSameStructure(previous, next) {
+  if (!previous || !next || previous.exists !== next.exists ||
+      previous.targets?.length !== next.targets?.length) return false;
+  const identity = (target) => JSON.stringify(
+    Object.keys(target).filter((key) => key !== "hit_count").sort()
+      .map((key) => [key, target[key]]),
+  );
+  return previous.targets.every((target, index) => identity(target) === identity(next.targets[index]));
+}
+
+// Keep one read in flight and coalesce later requests, preserving explicit edits.
+export function createProfileRefreshQueue(refresh) {
+  let active = null;
+  let queued = null;
+  return (options = {}) => {
+    queued = {
+      ...queued, ...options,
+      countsOnly: (queued?.countsOnly ?? true) && options.countsOnly === true,
+      selectFirstTarget: Boolean(queued?.selectFirstTarget || options.selectFirstTarget),
+    };
+    if (!active) {
+      active = Promise.resolve().then(async () => {
+        try {
+          while (queued) {
+            const next = queued;
+            queued = null;
+            await refresh(next);
+          }
+        } finally {
+          // Clear this before another microtask can enqueue behind a finished
+          // drain. A chained Promise.finally would leave that request stranded.
+          active = null;
+        }
+      });
+    }
+    return active;
+  };
+}
+
+// A slow scan must finish before the backend can replace its worker safely.
+export async function retryMonitoringStart(start, {
+  // Large real-model OCR frames can take more than five seconds to finish.
+  maxAttempts = 120,
+  timeoutMs = 30_000,
+  now = () => performance.now(),
+  wait = () => new Promise((resolve) => setTimeout(resolve, 250)),
+} = {}) {
+  const startedAt = now();
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await start();
+    } catch (error) {
+      // Include time spent inside the backend's worker-join attempt. Do not
+      // race or abandon an in-flight start, which could still start a session.
+      if (!String(error).includes("still stopping") || attempt >= maxAttempts ||
+          now() - startedAt >= timeoutMs) {
+        throw error;
+      }
+      await wait();
+      if (now() - startedAt >= timeoutMs) throw error;
+    }
+  }
+}
+
 export function visiblePreviewRect(element, viewport = {}) {
   if (!element || typeof element.getBoundingClientRect !== "function") {
     return null;

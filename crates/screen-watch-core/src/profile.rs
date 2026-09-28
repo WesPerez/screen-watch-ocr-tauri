@@ -1163,10 +1163,18 @@ pub fn toggle_all_profile_targets_at(
 }
 
 pub fn record_target_hits(targets: &mut [Map<String, Value>], target_ids: &[String]) -> bool {
-    let mut counts: HashMap<&str, u64> = HashMap::new();
+    let mut counts: HashMap<String, u64> = HashMap::new();
     for target_id in target_ids {
-        *counts.entry(target_id.as_str()).or_insert(0) += 1;
+        let count = counts.entry(target_id.clone()).or_insert(0);
+        *count = count.saturating_add(1);
     }
+    record_target_hit_counts(targets, &counts)
+}
+
+pub fn record_target_hit_counts(
+    targets: &mut [Map<String, Value>],
+    counts: &HashMap<String, u64>,
+) -> bool {
     if counts.is_empty() {
         return false;
     }
@@ -1177,6 +1185,9 @@ pub fn record_target_hits(targets: &mut [Map<String, Value>], target_ids: &[Stri
         let Some(delta) = counts.get(key.as_str()).copied() else {
             continue;
         };
+        if delta == 0 {
+            continue;
+        }
         let current = parse_hit_count(target.get("hit_count"));
         target.insert(
             "hit_count".to_string(),
@@ -1193,6 +1204,15 @@ pub fn record_profile_hits_at(
 ) -> io::Result<bool> {
     update_profile_targets(profile_path, |targets| {
         record_target_hits(targets, target_ids)
+    })
+}
+
+pub fn record_profile_hit_counts_at(
+    profile_path: impl AsRef<Path>,
+    counts: &HashMap<String, u64>,
+) -> io::Result<bool> {
+    update_profile_targets(profile_path, |targets| {
+        record_target_hit_counts(targets, counts)
     })
 }
 

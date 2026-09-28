@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   applyCheckIndicatorScale,
   buildProfileSourceOptions,
@@ -10,6 +11,7 @@ import {
   buildSelectedWindowConfigs,
   clearRestorePreviewFrames,
   coverRestorePreviewFrames,
+  createProfileRefreshQueue,
   evidenceDirectoryLogText,
   evidenceDirectoryStatusText,
   fitFixedMenuInViewport,
@@ -26,12 +28,14 @@ import {
   profileImportRequest,
   profileImportStatusText,
   profileTargetsEnabledStatusText,
+  profileTargetsHaveSameStructure,
   profileToggleAllLabel,
   profileWorkflowActionState,
   recordRepeatClick,
   resizeMultiPaneLayout,
   resizeStackedPaneLayout,
   resizeThreePaneLayout,
+  retryMonitoringStart,
   installWheelScroll,
   scanStatusText,
   selectIndexedListItem,
@@ -68,6 +72,7 @@ let currentMonitors = [];
 let currentWindows = [];
 let currentDataDir = "";
 let currentProfile = null;
+let renderedProfileNumber = null;
 let legacyMaxAlerts = null;
 let selectedMonitorIndexes = new Set();
 let selectedWindowHandles = new Set();
@@ -80,6 +85,9 @@ let monitoringActive = false;
 let profileMonitoringActive = false;
 let sourcePreviewTimer = null;
 let sourcePreviewsEnabled = false;
+let sourcePreviewWindowVisible = false;
+let sourcePreviewVisibilityTimer = null;
+let sourcePreviewVisibilityRequest = 0;
 let sourcePreviewRefreshing = false;
 let sourcePreviewLayoutBusyUntil = 0;
 let sourcePreviewRenderSignatureText = "";
@@ -286,7 +294,7 @@ function renderMonitoringEvent(payload) {
   }
   updateRunControls();
   if (transition.shouldRefreshProfile) {
-    loadProfile();
+    loadProfile({ countsOnly: true });
   }
 }
 
@@ -1047,8 +1055,49 @@ function scheduleSourcePreviews(delay = SOURCE_PREVIEW_SYNC_MS) {
 }
 
 function enableSourcePreviews(delay = 0) {
+  if (!sourcePreviewWindowVisible || document.hidden) {
+    return;
+  }
+  if (sourcePreviewVisibilityTimer) {
+    window.clearTimeout(sourcePreviewVisibilityTimer);
+    sourcePreviewVisibilityTimer = null;
+  }
   sourcePreviewsEnabled = true;
   scheduleSourcePreviews(delay);
+}
+
+function scheduleSourcePreviewVisibilityCheck() {
+  if (sourcePreviewVisibilityTimer) return;
+  // Restoring a minimized window without activating it can omit focus/resize
+  // notifications. Recheck native visibility at low frequency while paused;
+  // capture and image encoding remain disabled until the window is visible.
+  sourcePreviewVisibilityTimer = window.setTimeout(() => {
+    sourcePreviewVisibilityTimer = null;
+    syncSourcePreviewVisibility();
+  }, 5000);
+}
+
+async function syncSourcePreviewVisibility() {
+  const request = ++sourcePreviewVisibilityRequest;
+  try {
+    const appWindow = getCurrentWindow();
+    const [visible, minimized] = await Promise.all([
+      appWindow.isVisible(),
+      appWindow.isMinimized(),
+    ]);
+    if (request !== sourcePreviewVisibilityRequest) return;
+    // WebView2 can report document.hidden=false while its native window is minimized.
+    sourcePreviewWindowVisible = visible && !minimized;
+    if (!sourcePreviewWindowVisible || document.hidden) {
+      disableSourcePreviews();
+    } else if (!sourcePreviewsEnabled) {
+      coverSourcePreviewFrames();
+      enableSourcePreviews(SOURCE_PREVIEW_BUSY_RETRY_MS);
+    }
+  } catch (error) {
+    console.warn("Could not refresh native preview visibility", error);
+    if (request === sourcePreviewVisibilityRequest) scheduleSourcePreviewVisibilityCheck();
+  }
 }
 
 function disableSourcePreviews() {
@@ -1059,6 +1108,7 @@ function disableSourcePreviews() {
     sourcePreviewTimer = null;
   }
   clearDwmPreviews();
+  scheduleSourcePreviewVisibilityCheck();
 }
 
 function coverSourcePreviewFrames() {
@@ -1078,7 +1128,7 @@ function markSourcePreviewLayoutBusy(duration = SOURCE_PREVIEW_BUSY_RETRY_MS) {
 
 function sourcePreviewLayoutBusy() {
   return layoutBusy({
-    extraBusy: document.hidden,
+    extraBusy: document.hidden || !sourcePreviewWindowVisible,
     layoutActiveUntil:
       draggedTargetIndex !== null ? Number.POSITIVE_INFINITY : 0,
     now: Date.now(),
@@ -1217,11 +1267,21 @@ async function refreshSourcePreviews({ scheduled = false } = {}) {
     }
     let okCount = 0;
     for (const source of sources) {
+      if (!sourcePreviewWindowVisible || document.hidden) break;
       const card = cards.get(source.key);
       let dwmActive = false;
       try {
         if (source.kind === "window") {
           dwmActive = await syncDwmPreview(source, card);
+          if (!sourcePreviewWindowVisible || document.hidden) {
+            clearDwmPreviews();
+            break;
+          }
+          if (dwmActive) {
+            applySourcePreviewCardPresentation(card, sourcePreviewCardPresentation({ dwmActive }));
+            okCount += 1;
+            continue;
+          }
         } else {
           card.card.classList.remove("uses-dwm");
         }
@@ -1780,10 +1840,39 @@ function selectedProfileNumber() {
 }
 
 function renderProfile(profile, options = {}) {
+  const targetList = document.querySelector("#profile-targets");
+  if (options.countsOnly && renderedProfileNumber === selectedProfileNumber() &&
+      profileTargetsHaveSameStructure(currentProfile, profile) &&
+      targetList.querySelectorAll(".target-card").length === profile.targets.length) {
+    profile.targets.forEach((target, index) => {
+      if (targetHitCount(currentProfile.targets[index]) === targetHitCount(target)) return;
+      const card = targetList.children[index];
+      const count = targetHitCount(target);
+      const thumbnail = card.querySelector(".target-thumb");
+      let badge = thumbnail.querySelector(".target-hit-badge");
+      if (count > 0) {
+        if (!badge) {
+          badge = document.createElement("b");
+          badge.className = "target-hit-badge";
+          thumbnail.appendChild(badge);
+        }
+        badge.textContent = String(count);
+      } else {
+        badge?.remove();
+      }
+      card.querySelector(".target-text small").textContent = profileTargetMeta(target, index);
+      card.querySelector('[data-action="clear-hits"]').disabled = targetActionState(
+        target, index, profile.targets.length,
+      ).clearHitsDisabled;
+    });
+    currentProfile = profile;
+    document.querySelector("#profile-result").textContent = JSON.stringify(profile, null, 2);
+    return;
+  }
   currentProfile = profile;
+  renderedProfileNumber = selectedProfileNumber();
   const summary = document.querySelector("#profile-summary");
   const result = document.querySelector("#profile-result");
-  const targetList = document.querySelector("#profile-targets");
   const toggleAllButton = document.querySelector("#profile-toggle-all");
   const state = profile.exists ? "已存在" : "未创建";
   const allEnabled = profile.allEnabled ? "全部启用" : "部分/全部停用";
@@ -1828,7 +1917,7 @@ function renderProfileTarget(target, index) {
   item.addEventListener("click", () => clickProfileTarget(index));
   item.addEventListener("contextmenu", (event) => {
     event.preventDefault();
-    showTargetContextMenu(event.clientX, event.clientY, target, index);
+    showTargetContextMenu(event.clientX, event.clientY, currentProfile.targets[index], index);
   });
   item.addEventListener("dragstart", (event) => {
     draggedTargetIndex = index;
@@ -1911,12 +2000,7 @@ function renderProfileTarget(target, index) {
   path.textContent = target.path || "-";
 
   const meta = document.createElement("small");
-  meta.textContent = [
-    `#${index + 1}`,
-    target.size || "unknown size",
-    `hits ${hitCount}`,
-    target.id ? `id ${target.id}` : "no id",
-  ].join(" · ");
+  meta.textContent = profileTargetMeta(target, index);
 
   text.replaceChildren(title, path, meta);
   main.replaceChildren(enabled, thumbnail, text);
@@ -1947,9 +2031,17 @@ function renderProfileTarget(target, index) {
       "danger",
     ),
   );
+  actions.children[3].dataset.action = "clear-hits";
 
   item.replaceChildren(main, actions);
   return item;
+}
+
+function profileTargetMeta(target, index) {
+  return [
+    `#${index + 1}`, target.size || "unknown size", `hits ${targetHitCount(target)}`,
+    target.id ? `id ${target.id}` : "no id",
+  ].join(" · ");
 }
 
 function selectProfileTarget(index) {
@@ -2087,19 +2179,22 @@ function targetButton(label, onClick, disabled = false, variant = "") {
   return button;
 }
 
-async function loadProfile(options = {}) {
+const loadProfile = createProfileRefreshQueue(async (options) => {
   const status = document.querySelector("#status");
+  const profileNumber = selectedProfileNumber();
   try {
     const profile = await invoke("load_profile", {
-      profileNumber: selectedProfileNumber(),
+      profileNumber,
     });
+    if (selectedProfileNumber() !== profileNumber) return;
     renderProfile(profile, options);
-    applyProfileSources(profile.profile || {});
+    if (!options.countsOnly) applyProfileSources(profile.profile || {});
   } catch (error) {
+    if (selectedProfileNumber() !== profileNumber) return;
     document.querySelector("#profile-result").textContent = String(error);
     status.textContent = String(error);
   }
-}
+});
 
 async function switchProfile() {
   await persistLastProfile();
@@ -2562,10 +2657,13 @@ async function startProfileMonitoring() {
   try {
     await refreshWindows();
     await persistProfileSources();
-    const session = await invoke("start_profile_monitoring_session", {
+    const request = {
       profileNumber: selectedProfileNumber(),
       options: requireProfileOptions("start-monitoring"),
-    });
+    };
+    const session = await retryMonitoringStart(() =>
+      invoke("start_profile_monitoring_session", request),
+    );
     rememberMonitoringSession(session);
     monitoringActive = Boolean(session.running);
     profileMonitoringActive = Boolean(session.running);
@@ -2793,17 +2891,20 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     disableSourcePreviews();
   } else {
-    coverSourcePreviewFrames();
-    enableSourcePreviews(SOURCE_PREVIEW_BUSY_RETRY_MS);
+    syncSourcePreviewVisibility();
   }
 });
 window.addEventListener("focus", () => {
   coverSourcePreviewFrames();
-  enableSourcePreviews(SOURCE_PREVIEW_BUSY_RETRY_MS);
+  syncSourcePreviewVisibility();
 });
-refresh().finally(() => {
-  enableSourcePreviews(SOURCE_PREVIEW_BUSY_RETRY_MS);
+Promise.all([
+  getCurrentWindow().onResized(syncSourcePreviewVisibility),
+  getCurrentWindow().onFocusChanged(syncSourcePreviewVisibility),
+]).then(syncSourcePreviewVisibility).catch((error) => {
+  console.warn("Could not listen for native preview visibility", error);
 });
+refresh().finally(syncSourcePreviewVisibility);
 attachMonitoringEvents().catch((error) => {
   document.querySelector("#status").textContent = String(error);
 });

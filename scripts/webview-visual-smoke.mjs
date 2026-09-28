@@ -22,12 +22,6 @@ const evidenceDir = path.join(
   "webview-visual-smoke-evidence",
 );
 const evidenceLogDir = path.join(evidenceDir, "logs");
-const buildInfoPath = path.join(
-  windowsProjectRoot,
-  "target",
-  "release",
-  "screen-watch-ocr-tauri.build-info.json",
-);
 
 const args = new Set(process.argv.slice(2));
 const shouldWriteRecords = args.has("--record") && !args.has("--no-record");
@@ -35,14 +29,19 @@ const gateMode = valueArg("--gate") || "all";
 const exePath = path.resolve(
   valueArg("--exe-path") || process.env.SCREENWATCH_WEBVIEW_SMOKE_EXE || defaultExePath,
 );
+const buildInfoPath = exePath.replace(/\.exe$/i, ".build-info.json");
 const monitoringSoakMs = clampNumber(
   numberArg(
     "--soak-ms",
     Number(process.env.SCREENWATCH_MONITORING_SOAK_MS || 60000),
   ),
   10000,
-  3600000,
+  48 * 60 * 60 * 1000,
 );
+const changingSource = args.has("--changing-source");
+const hideAfterMs = valueArg("--hide-after-ms")
+  ? clampNumber(numberArg("--hide-after-ms", 0), 0, monitoringSoakMs)
+  : null;
 const runStamp = timestamp();
 const runRoot = path.join(
   windowsProjectRoot,
@@ -81,6 +80,76 @@ let helperProcess = null;
 let clipboardSession = null;
 let cdp = null;
 let stageLegacyFixture = null;
+let resourceSampler = null;
+const resourceSamplesPath = path.join(runRoot, "process-resources.jsonl");
+const resourceStopPath = path.join(runRoot, "stop-resource-sampler");
+
+async function startResourceSampler() {
+  const child = spawn("powershell.exe", [
+    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+    path.join(windowsProjectRoot, "scripts", "measure-process-resources.ps1"),
+    "-RootProcessId", String(appProcess.pid),
+    "-OutputPath", resourceSamplesPath,
+    "-StopPath", resourceStopPath,
+  ], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+  const sampler = { child, error: "", exited: false, exitCode: null };
+  resourceSampler = sampler;
+  child.stderr.on("data", (chunk) => { sampler.error += chunk.toString(); });
+  child.on("error", (error) => { sampler.error = String(error); });
+  child.on("exit", (code) => { sampler.exited = true; sampler.exitCode = code; });
+  await waitFor(() => {
+    if (sampler.exited || sampler.error) {
+      throw new Error(`resource sampler failed: ${sampler.error || sampler.exitCode}`);
+    }
+    return fs.existsSync(resourceSamplesPath) && fs.statSync(resourceSamplesPath).size > 0;
+  }, "first process resource sample", 20000, 250);
+}
+
+async function stopResourceSampler() {
+  if (!resourceSampler) return null;
+  const sampler = resourceSampler;
+  fs.writeFileSync(resourceStopPath, "stop\n");
+  await waitFor(() => sampler.exited, "resource sampler exit", 10000, 100);
+  resourceSampler = null;
+  if (sampler.exitCode !== 0 || sampler.error) {
+    throw new Error(`resource sampler failed: ${sampler.error || sampler.exitCode}`);
+  }
+  const samples = fs.readFileSync(resourceSamplesPath, "utf8").trim().split(/\r?\n/).map(JSON.parse);
+  const summarize = (role) => {
+    const values = samples.map((sample) => {
+      const processes = sample.processes.filter((item) => !role || item.role === role);
+      const sum = (key) => processes.reduce((total, item) => total + item[key], 0);
+      return {
+        elapsedMs: sample.elapsedMs, intervalMs: sample.intervalMs,
+        cpuCorePercent: sum("cpuCorePercent"),
+        privateMiB: sum("privateBytes") / 1024 ** 2,
+        workingSetMiB: sum("workingSetBytes") / 1024 ** 2,
+        handles: sum("handles"), threads: sum("threads"),
+        gdiObjects: sum("gdiObjects"), userObjects: sum("userObjects"),
+        hotThreadCorePercent: Math.max(0, ...processes.map((item) => item.hotThreadCorePercent)),
+      };
+    });
+    const timed = values.slice(1);
+    const duration = timed.reduce((sum, item) => sum + item.intervalMs, 0);
+    const peak = (key) => Math.max(...values.map((item) => item[key]));
+    const averageCpuCorePercent = duration > 0
+      ? timed.reduce((sum, item) => sum + item.cpuCorePercent * item.intervalMs, 0) / duration : 0;
+    return {
+      averageCpuCorePercent,
+      averageCpuMachinePercent: averageCpuCorePercent / samples[0].logicalProcessors,
+      peakCpuCorePercent: peak("cpuCorePercent"), peakHotThreadCorePercent: peak("hotThreadCorePercent"),
+      peakPrivateMiB: peak("privateMiB"), peakWorkingSetMiB: peak("workingSetMiB"),
+      peakHandles: peak("handles"), peakThreads: peak("threads"),
+      peakGdiObjects: peak("gdiObjects"), peakUserObjects: peak("userObjects"),
+      first: values[0], last: values.at(-1),
+    };
+  };
+  return {
+    path: resourceSamplesPath, sampleCount: samples.length,
+    logicalProcessors: samples[0].logicalProcessors,
+    app: summarize("app"), webview: summarize("webview"), total: summarize(null),
+  };
+}
 
 function valueArg(name) {
   const index = process.argv.indexOf(name);
@@ -195,6 +264,14 @@ function startHelperWindow() {
   const script = `
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class SmokeHelperVisibility {
+  [DllImport("user32.dll")]
+  public static extern bool ShowWindow(IntPtr window, int command);
+}
+"@
 $form = New-Object System.Windows.Forms.Form
 $form.Text = '${helperTitle.replaceAll("'", "''")}'
 $form.StartPosition = 'Manual'
@@ -210,6 +287,21 @@ $label.Font = New-Object System.Drawing.Font('Segoe UI', 18, [System.Drawing.Fon
 $label.ForeColor = [System.Drawing.Color]::White
 $label.Text = "WINDOW SOURCE\`r\`n${runStamp}"
 $form.Controls.Add($label)
+$form.Add_Shown({ [SmokeHelperVisibility]::ShowWindow($form.Handle, 5) | Out-Null })
+${changingSource ? `
+$marker = New-Object System.Windows.Forms.Panel
+$marker.SetBounds(4, 4, 12, 12)
+$form.Controls.Add($marker)
+$marker.BringToFront()
+$script:smokeTick = 0
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 400
+$timer.Add_Tick({
+  $script:smokeTick += 1
+  $marker.BackColor = [System.Drawing.Color]::FromArgb(($script:smokeTick * 17) % 255, 44, 88)
+})
+$timer.Start()
+` : ""}
 [System.Windows.Forms.Application]::Run($form)
 `;
   const child = spawn(
@@ -218,7 +310,7 @@ $form.Controls.Add($label)
     {
       cwd: windowsProjectRoot,
       stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: false,
+      windowsHide: true,
     },
   );
   child.stdout?.on("data", (chunk) => {
@@ -305,6 +397,8 @@ function startApp() {
   const env = {
     ...process.env,
     LOCALAPPDATA: localAppData,
+    APPDATA: path.join(runRoot, "roaming"),
+    WEBVIEW2_USER_DATA_FOLDER: path.join(runRoot, "webview2"),
     SCREENWATCH_TAURI_SINGLE_INSTANCE_PORT: String(singleInstancePort),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${cdpPort}`,
   };
@@ -646,6 +740,8 @@ Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public static class SmokeScreenshotUser32 {
+  [DllImport("user32.dll")]
+  public static extern bool SetProcessDPIAware();
   [StructLayout(LayoutKind.Sequential)]
   public struct RECT {
     public int Left;
@@ -660,6 +756,7 @@ public static class SmokeScreenshotUser32 {
 }
 "@
 $file = ${psHereString(file)}
+[SmokeScreenshotUser32]::SetProcessDPIAware() | Out-Null
 $process = Get-Process -Id ${appProcess.pid} -ErrorAction Stop
 $deadline = (Get-Date).AddSeconds(10)
 while ($process.MainWindowHandle -eq 0 -and (Get-Date) -lt $deadline) {
@@ -702,6 +799,7 @@ public static class SmokeUser32 {
   [DllImport("user32.dll")]
   public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 }
+
 "@
 $process = Get-Process -Id ${appProcess.pid} -ErrorAction Stop
 $deadline = (Get-Date).AddSeconds(10)
@@ -716,6 +814,92 @@ if ($process.MainWindowHandle -eq 0) {
 `;
   await runPowershell(script, "resize app window");
   log("resized app window", { width, height });
+}
+
+async function setAppMinimized(minimized) {
+  const previewCallsBefore = await evalJs("window.__soakPreviewCalls || 0");
+  const title = JSON.parse(fs.readFileSync(path.join(windowsProjectRoot, "src-tauri", "tauri.conf.json"), "utf8"))
+    .app.windows.find((item) => item.label === "main").title;
+  const nativeOutput = await runPowershell(`
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class SmokeVisibilityUser32 {
+  private delegate bool EnumWindowProc(IntPtr window, IntPtr parameter);
+  [DllImport("user32.dll")]
+  private static extern bool EnumWindows(EnumWindowProc callback, IntPtr parameter);
+  [DllImport("user32.dll")]
+  private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  private static extern int GetWindowText(IntPtr window, StringBuilder text, int count);
+  [DllImport("user32.dll")]
+  public static extern bool ShowWindowAsync(IntPtr hWnd, int command);
+  [DllImport("user32.dll")]
+  public static extern bool IsIconic(IntPtr hWnd);
+  public static IntPtr FindMainWindow(uint processId, string title) {
+    IntPtr found = IntPtr.Zero;
+    int matches = 0;
+    EnumWindows((window, parameter) => {
+      uint owner;
+      GetWindowThreadProcessId(window, out owner);
+      if (owner != processId) return true;
+      var text = new StringBuilder(512);
+      GetWindowText(window, text, text.Capacity);
+      if (text.ToString() == title) { found = window; matches++; }
+      return true;
+    }, IntPtr.Zero);
+    if (matches != 1) throw new InvalidOperationException("Expected one owned main window, got " + matches);
+    return found;
+  }
+}
+"@
+$process = Get-Process -Id ${appProcess.pid} -ErrorAction Stop
+$mainWindow = [SmokeVisibilityUser32]::FindMainWindow(${appProcess.pid}, '${title.replaceAll("'", "''")}')
+[SmokeVisibilityUser32]::ShowWindowAsync($mainWindow, ${minimized ? 6 : 9}) | Out-Null
+$deadline = [Diagnostics.Stopwatch]::StartNew()
+while ([SmokeVisibilityUser32]::IsIconic($mainWindow) -ne $${Boolean(minimized)} -and $deadline.ElapsedMilliseconds -lt 10000) {
+  Start-Sleep -Milliseconds 50
+}
+if ([SmokeVisibilityUser32]::IsIconic($mainWindow) -ne $${Boolean(minimized)}) {
+  throw "Native minimized state did not reach ${Boolean(minimized)}"
+}
+[pscustomobject]@{
+  hwnd = $mainWindow.ToInt64()
+  processMainWindowHandle = $process.MainWindowHandle.ToInt64()
+  minimized = [SmokeVisibilityUser32]::IsIconic($mainWindow)
+} | ConvertTo-Json -Compress
+`, minimized ? "minimize test app" : "restore test app");
+  log("native window visibility verified", {
+    minimized, native: JSON.parse(nativeOutput.trim()), documentHidden: await evalJs("document.hidden"),
+  });
+  if (minimized) {
+    if (previewCallsBefore === 0) throw new Error("No visible preview calls were observed before minimization");
+    let lastCount = previewCallsBefore;
+    let quietSince = Date.now();
+    await waitFor(async () => {
+      const count = await evalJs("window.__soakPreviewCalls || 0");
+      if (count !== lastCount) {
+        lastCount = count;
+        quietSince = Date.now();
+      }
+      return Date.now() - quietSince >= 2000;
+    }, "preview requests suspended while minimized", 15000, 200);
+  } else {
+    try {
+      await waitFor(async () => (await evalJs("window.__soakPreviewCalls || 0")) > previewCallsBefore,
+        "preview requests resumed after restore", 15000, 200);
+    } catch (error) {
+      const visibility = await evalJs(`(async () => ({
+        documentHidden: document.hidden,
+        visible: await window.__TAURI_INTERNALS__.invoke('plugin:window|is_visible', { label: 'main' }),
+        minimized: await window.__TAURI_INTERNALS__.invoke('plugin:window|is_minimized', { label: 'main' }),
+        previewCalls: window.__soakPreviewCalls,
+        controls: window.__soakControlTrace,
+      }))()`);
+      throw new Error(`${error.message}: ${JSON.stringify(visibility)}`);
+    }
+  }
 }
 
 function runPowershell(script, label) {
@@ -1670,7 +1854,6 @@ async function setMonitoringSmokeInputs() {
       const input = document.querySelector(selector);
       if (!input) return;
       input.value = value;
-      input.dispatchEvent(new Event('change', { bubbles: true }));
     };
     setValue('#profile-interval-ms', '500');
     setValue('#profile-cooldown', '0');
@@ -1679,12 +1862,30 @@ async function setMonitoringSmokeInputs() {
     setValue('#profile-max-templates', '10');
     setValue('#profile-max-alerts', '10');
     const beep = document.querySelector('#profile-beep');
-    if (beep?.checked) {
+    if (beep) {
       beep.checked = false;
+      // Persist one complete snapshot after all fields are set.
       beep.dispatchEvent(new Event('change', { bubbles: true }));
     }
     return true;
   })()`);
+  await waitFor(async () => {
+    const uiReady = await evalJs(`(() => {
+      return document.querySelector('#profile-interval-ms').value === '500' &&
+        document.querySelector('#profile-cooldown').value === '0' &&
+        !document.querySelector('#profile-beep').checked;
+    })()`);
+    if (!uiReady) return false;
+    try {
+      const profile = JSON.parse(fs.readFileSync(
+        path.join(localAppData, 'ScreenWatchOCR', 'profiles', 'profile_1.json'), 'utf8',
+      ));
+      return profile.match?.interval_ms === 500 && profile.match?.cooldown === 0 &&
+        profile.match?.beep === false && profile.match?.max_templates === 10;
+    } catch (_error) {
+      return false;
+    }
+  }, "monitoring settings persisted before scanning", 10000, 100);
 }
 
 async function clearAllProfileTargetsForSmoke() {
@@ -1694,6 +1895,7 @@ async function clearAllProfileTargetsForSmoke() {
     return true;
   })()`);
   await waitForCardCount(0);
+  await waitForReadyStatus();
 }
 
 async function waitForMonitoringStart(description) {
@@ -1712,6 +1914,10 @@ async function waitForMonitoringStart(description) {
 }
 
 async function stopMonitoringFromUi(description) {
+  const current = await monitoringState();
+  if (current.buttonText === "开始监控" && !current.buttonDisabled && !current.running) {
+    return current;
+  }
   await clickSelector("#profile-monitor-start");
   return waitFor(async () => {
     const state = await monitoringState();
@@ -2093,9 +2299,9 @@ async function runOneShotScanGate() {
     const result = await selectOnlyHelperWindowSource();
     return result.ok ? result : null;
   }, "exclusive helper window source for one-shot scan", 20000, 500);
-  await setMonitoringSmokeInputs();
   await clearAllProfileTargetsForSmoke();
   const capturedTargetState = await captureProfileTargetForSmoke("one-shot scan");
+  await setMonitoringSmokeInputs();
   await scrollProfileTargetsIntoView();
   const preparedScreenshot = await captureScreenshot("profile-one-shot-scan-prepared");
 
@@ -2144,9 +2350,9 @@ async function runMonitoringGate() {
     const result = await selectOnlyHelperWindowSource();
     return result.ok ? result : null;
   }, "exclusive helper window source", 20000, 500);
-  await setMonitoringSmokeInputs();
   await clearAllProfileTargetsForSmoke();
   const capturedTargetState = await captureProfileTargetForSmoke("monitoring restart");
+  await setMonitoringSmokeInputs();
   await scrollProfileTargetsIntoView();
   const preparedScreenshot = await captureScreenshot("profile-monitoring-prepared");
 
@@ -2213,18 +2419,66 @@ async function runMonitoringSoakGate() {
     const result = await selectOnlyHelperWindowSource();
     return result.ok ? result : null;
   }, "exclusive helper window source for monitoring soak", 20000, 500);
-  await setMonitoringSmokeInputs();
   await clearAllProfileTargetsForSmoke();
   const capturedTargetState = await captureProfileTargetForSmoke("monitoring soak");
+  await setMonitoringSmokeInputs();
   await scrollProfileTargetsIntoView();
   const preparedScreenshot = await captureScreenshot("profile-monitoring-soak-prepared");
 
   let monitorStarted = false;
   let stoppedState = null;
+  let minimized = false;
+  let hiddenAtUtc = null;
+  let hiddenPreviewCalls = null;
   try {
+    await evalJs(`(() => {
+      window.__soakControlTrace = [];
+      window.__soakPreviewCalls = 0;
+      const record = (entry) => {
+        window.__soakControlTrace.push({ time: Date.now(), ...entry });
+        if (window.__soakControlTrace.length > 64) window.__soakControlTrace.shift();
+      };
+      // Tauri defines invoke as non-writable; trace its fetch transport instead.
+      const originalFetch = window.fetch;
+      window.fetch = function(input, ...args) {
+        let command = '';
+        try {
+          const url = new URL(typeof input === 'string' ? input : input.url);
+          if (url.hostname === 'ipc.localhost') command = decodeURIComponent(url.pathname.slice(1));
+        } catch (_error) { }
+        if (command === 'sync_dwm_preview' || /^capture_.*_preview/.test(command)) {
+          window.__soakPreviewCalls += 1;
+        }
+        if (/^(start_.*monitoring|stop_monitoring)/.test(command)) {
+          record({ command, stack: new Error().stack });
+        }
+        const response = originalFetch.call(this, input, ...args);
+        if (command === 'plugin:window|is_visible' || command === 'plugin:window|is_minimized') {
+          response.then((value) => value.clone().text()).then((body) => {
+            record({ visibilityCommand: command, result: body });
+          }).catch((error) => record({ visibilityCommand: command, error: String(error) }));
+        }
+        return response;
+      };
+      document.addEventListener('click', (event) => {
+        const button = event.target.closest?.('button');
+        if (button?.id.includes('monitor')) {
+          record({ click: button.id, trusted: event.isTrusted });
+        }
+      }, true);
+      return true;
+    })()`);
     await clickSelector("#profile-monitor-start");
     const startState = await waitForMonitoringStart("monitoring soak start with hits");
     monitorStarted = true;
+    await startResourceSampler();
+    await evalJs(`(() => {
+      window.__soakGalleryNodes = [...document.querySelectorAll('#profile-targets .target-card')]
+        .map((card) => ({ card, image: card.querySelector('img'), src: card.querySelector('img')?.src }));
+      return window.__soakGalleryNodes.length;
+    })()`);
+    const initialDom = await cdp.send("Memory.getDOMCounters");
+    const initialHeap = await cdp.send("Runtime.getHeapUsage");
     const startedAt = Date.now();
     const samples = [monitoringSample(0, startState)];
     let midScreenshot = null;
@@ -2240,12 +2494,27 @@ async function runMonitoringSoakGate() {
         !state.running ||
         state.generation !== startState.generation
       ) {
-        throw new Error(`monitoring soak became unhealthy at ${elapsedMs}ms: ${JSON.stringify(state)}`);
+        const controls = await evalJs("window.__soakControlTrace");
+        throw new Error(`monitoring soak became unhealthy at ${elapsedMs}ms: ${JSON.stringify({
+          ...monitoringSample(elapsedMs, state), running: state.running,
+          buttonText: state.buttonText, buttonDisabled: state.buttonDisabled,
+          session: state.session, recentLogs: state.logRows.slice(0, 5), controls,
+        })}`);
       }
       samples.push(monitoringSample(elapsedMs, state));
+      if (minimized && (await evalJs("window.__soakPreviewCalls")) !== hiddenPreviewCalls) {
+        throw new Error("preview requests continued while the app was minimized");
+      }
       if (!capturedMidpoint && elapsedMs >= monitoringSoakMs / 2) {
-        midScreenshot = await captureScreenshot("profile-monitoring-soak-mid");
+        if (!minimized) midScreenshot = await captureScreenshot("profile-monitoring-soak-mid");
         capturedMidpoint = true;
+      }
+      if (!minimized && hideAfterMs !== null && elapsedMs >= hideAfterMs) {
+        await setAppMinimized(true);
+        minimized = true;
+        hiddenAtUtc = new Date().toISOString();
+        hiddenPreviewCalls = await evalJs("window.__soakPreviewCalls");
+        log("monitoring soak continues with the app minimized", { hiddenAtUtc });
       }
     }
 
@@ -2268,15 +2537,49 @@ async function runMonitoringSoakGate() {
     if (progressDelta < Math.min(8, minTickDelta)) {
       throw new Error(`monitoring soak progress log delta ${progressDelta} below expected ${Math.min(8, minTickDelta)}`);
     }
+    const finalDom = await cdp.send("Memory.getDOMCounters");
+    const finalHeap = await cdp.send("Runtime.getHeapUsage");
+    const galleryStable = await evalJs(`(() => {
+      const cards = [...document.querySelectorAll('#profile-targets .target-card')];
+      return cards.length > 0 && cards.length === window.__soakGalleryNodes.length &&
+        window.__soakGalleryNodes.every((item, index) => item.card === cards[index] &&
+          item.image === cards[index].querySelector('img') && item.image?.src === item.src);
+    })()`);
+    if (!galleryStable) throw new Error("hit-count flush replaced gallery cards or thumbnails");
+    // Preserve the completed monitoring evidence if a later restore/cleanup
+    // assertion fails, instead of reporting an empty gate after a long run.
+    gateResults.monitoringSoak = {
+      status: "monitoring-complete-awaiting-restore",
+      durationMs: monitoringSoakMs, changingSource, hiddenAtUtc, hiddenPreviewCalls,
+      galleryStable, tickDelta, hitDelta, progressDelta, distinctTickCounts,
+      startState: monitoringSample(0, startState),
+      endState: monitoringSample(Date.now() - startedAt, endState),
+      dom: { initial: initialDom, final: finalDom },
+      heap: { initial: initialHeap, final: finalHeap },
+      resourceSamplesPath,
+      controls: await evalJs("window.__soakControlTrace"),
+    };
+    if (minimized) {
+      await setAppMinimized(false);
+      minimized = false;
+    }
     const runningScreenshot = await captureScreenshot("profile-monitoring-soak-running");
     stoppedState = await stopMonitoringFromUi("monitoring soak stop");
     monitorStarted = false;
+    const resources = await stopResourceSampler();
 
     const result = {
       status: "pass",
       selected,
       capturedTargetState,
       durationMs: monitoringSoakMs,
+      changingSource,
+      hiddenAtUtc,
+      hiddenPreviewCalls,
+      controls: await evalJs("window.__soakControlTrace"),
+      galleryStable,
+      dom: { initial: initialDom, final: finalDom },
+      heap: { initial: initialHeap, final: finalHeap },
       startState,
       endState,
       stoppedState,
@@ -2285,6 +2588,7 @@ async function runMonitoringSoakGate() {
       progressDelta,
       distinctTickCounts,
       samples,
+      resources,
       screenshots: [
         preparedScreenshot,
         ...(midScreenshot ? [midScreenshot] : []),
@@ -2294,6 +2598,13 @@ async function runMonitoringSoakGate() {
     gateResults.monitoringSoak = result;
     return result;
   } finally {
+    if (minimized) {
+      try {
+        await setAppMinimized(false);
+      } catch (error) {
+        log(`monitoring soak cleanup restore failed: ${error.message || error}`);
+      }
+    }
     if (monitorStarted) {
       try {
         await stopMonitoringFromUi("monitoring soak cleanup stop");
@@ -2408,14 +2719,7 @@ async function runGalleryGate() {
   const images = createInputImages();
   const importedCount = images.length;
   const importedState = await importProfileImages(images);
-  const oversizedCards = importedState.cards.filter((card) =>
-    card.card.width > 52 ||
-    card.card.height > 56 ||
-    card.thumb.height > 28
-  );
-  if (oversizedCards.length > 0) {
-    throw new Error(`target cards are too large: ${JSON.stringify(oversizedCards)}`);
-  }
+  assertCompactTargetGallery(importedState, "gallery import");
   setFirstTargetHitCount(7);
   await clickSelector("#profile-load");
   await waitForCardCount(importedCount);
@@ -2912,6 +3216,11 @@ async function main() {
   const target = await waitForWebviewTarget();
   cdp = new CdpClient(target.webSocketDebuggerUrl);
   await cdp.connect();
+  cdp.listeners.set("Runtime.consoleAPICalled", [(event) => {
+    if (["warning", "error"].includes(event.type)) {
+      log("WebView console", { type: event.type, messages: event.args?.map((arg) => arg.value || arg.description) });
+    }
+  }]);
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
   await cdp.send("Page.bringToFront");
@@ -3002,6 +3311,14 @@ main()
     process.exitCode = 1;
   })
   .finally(async () => {
+    if (resourceSampler) {
+      try {
+        await stopResourceSampler();
+      } catch (error) {
+        resourceSampler?.child.kill();
+        console.error(`resource sampler cleanup failed: ${error.message}`);
+      }
+    }
     if (clipboardSession) {
       try {
         await clipboardSession.restore();

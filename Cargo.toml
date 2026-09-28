@@ -4,6 +4,10 @@ members = [
   "src-tauri",
 ]
 resolver = "2"
+exclude = ["vendor/pure-onnx-ocr"]
+
+[patch.crates-io]
+pure-onnx-ocr = { path = "vendor/pure-onnx-ocr" }
 
 [workspace.package]
 edition = "2021"

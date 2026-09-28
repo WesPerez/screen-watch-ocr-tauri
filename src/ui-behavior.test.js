@@ -12,6 +12,7 @@ import {
   clearRestorePreviewFrames,
   captureLayoutRatios,
   coverRestorePreviewFrames,
+  createProfileRefreshQueue,
   currentWindowGeometry,
   evidenceDirectoryLogText,
   evidenceDirectoryStatusText,
@@ -32,6 +33,7 @@ import {
   profileImportRequest,
   profileImportStatusText,
   profileTargetsEnabledStatusText,
+  profileTargetsHaveSameStructure,
   profileToggleAllLabel,
   profileWorkflowActionState,
   profileSourceOptionsHaveSources,
@@ -41,6 +43,7 @@ import {
   resizeStackedPaneLayout,
   resizeThreePaneLayout,
   restoreLayoutPlan,
+  retryMonitoringStart,
   scrollbarOverflowState,
   selectIndexedListItem,
   setRestoreOverlayCovered,
@@ -67,6 +70,122 @@ import {
   windowResolutionStatusText,
   windowResizeTransition,
 } from "./ui-behavior.js";
+
+test("hit-only refresh preserves the gallery only for identical target identities and order", () => {
+  const previous = { exists: true, targets: [
+    { id: "a", path: "a.png", enabled: true, hit_count: 0 },
+    { id: "b", path: "b.png", enabled: false, hit_count: 12 },
+  ] };
+  const next = structuredClone(previous);
+  next.targets[0].hit_count = 1000000;
+  assert.equal(profileTargetsHaveSameStructure(previous, next), true);
+  for (const change of [
+    (value) => value.targets.reverse(),
+    (value) => { value.targets[0].path = "replaced.png"; },
+    (value) => { value.targets[0].enabled = false; },
+    (value) => value.targets.pop(),
+  ]) {
+    const changed = structuredClone(next);
+    change(changed);
+    assert.equal(profileTargetsHaveSameStructure(previous, changed), false);
+  }
+});
+
+test("profile refresh coalesces slow reads and retains explicit refresh intent", async () => {
+  const calls = [];
+  let releaseFirst;
+  const firstRead = new Promise((resolve) => { releaseFirst = resolve; });
+  const refresh = createProfileRefreshQueue(async (options) => {
+    calls.push(options);
+    if (calls.length === 1) await firstRead;
+  });
+  const first = refresh({ countsOnly: true });
+  await Promise.resolve();
+  for (let index = 0; index < 100; index += 1) refresh({ countsOnly: true });
+  refresh({ selectFirstTarget: true });
+  const last = refresh({ countsOnly: true });
+  assert.equal(calls.length, 1);
+  releaseFirst();
+  await Promise.all([first, last]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].countsOnly, false);
+  assert.equal(calls[1].selectFirstTarget, true);
+  await refresh({ countsOnly: true });
+  assert.equal(calls.length, 3);
+});
+
+test("profile refresh consumes a request arriving as the previous read settles", async () => {
+  const calls = [];
+  let subsequent;
+  const refresh = createProfileRefreshQueue(async (options) => {
+    calls.push(options);
+    if (calls.length === 1) {
+      queueMicrotask(() => queueMicrotask(() => {
+        subsequent = refresh({ selectFirstTarget: true });
+      }));
+    }
+  });
+  await refresh({ countsOnly: true });
+  assert.ok(subsequent);
+  await subsequent;
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].countsOnly, false);
+  assert.equal(calls[1].selectFirstTarget, true);
+});
+
+test("monitoring restart tolerates a previous OCR scan taking more than five seconds", async () => {
+  let attempts = 0;
+  let waits = 0;
+  const session = { running: true, generation: 2 };
+  assert.equal(await retryMonitoringStart(async () => {
+    attempts += 1;
+    if (attempts < 25) throw new Error("previous monitoring scan is still stopping");
+    return session;
+  }, { wait: async () => { waits += 1; } }), session);
+  assert.equal(attempts, 25);
+  assert.equal(waits, 24);
+});
+
+test("monitoring restart bounds retries and immediately reports unrelated errors", async () => {
+  let attempts = 0;
+  await assert.rejects(retryMonitoringStart(async () => {
+    attempts += 1;
+    throw new Error("still stopping");
+  }, { maxAttempts: 3, wait: async () => {} }), /still stopping/);
+  assert.equal(attempts, 3);
+  attempts = 0;
+  await assert.rejects(retryMonitoringStart(async () => {
+    attempts += 1;
+    throw new Error("invalid profile");
+  }, { wait: async () => { assert.fail("unrelated error must not be retried"); } }), /invalid profile/);
+  assert.equal(attempts, 1);
+});
+
+test("monitoring restart budget includes slow backend calls and delayed retries", async () => {
+  let elapsed = 0;
+  let attempts = 0;
+  await assert.rejects(retryMonitoringStart(async () => {
+    attempts += 1;
+    elapsed += 1200;
+    throw new Error("previous monitoring scan is still stopping");
+  }, {
+    now: () => elapsed,
+    wait: async () => { elapsed += 250; },
+  }), /still stopping/);
+  assert.equal(attempts, 21);
+  assert.equal(elapsed, 30200);
+
+  elapsed = 0;
+  attempts = 0;
+  await assert.rejects(retryMonitoringStart(async () => {
+    attempts += 1;
+    throw new Error("still stopping");
+  }, {
+    now: () => elapsed,
+    wait: async () => { elapsed += 31_000; },
+  }), /still stopping/);
+  assert.equal(attempts, 1);
+});
 
 function fakeInput(value) {
   const listeners = new Map();

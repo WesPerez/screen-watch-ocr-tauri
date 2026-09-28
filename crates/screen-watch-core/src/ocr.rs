@@ -470,6 +470,7 @@ fn native_ocr_worker_loop(
     model_dir: PathBuf,
     receiver: std::sync::mpsc::Receiver<NativeOcrMessage>,
 ) {
+    crate::detect::enter_background_work_mode();
     let mut state = NativeOcrEngineState::Uninitialized;
     while let Ok(message) = receiver.recv() {
         match message {
@@ -1013,6 +1014,91 @@ mod tests {
             combined.to_lowercase().contains(&expected.to_lowercase()),
             "OCR smoke text did not contain {expected:?}; rows were: {combined:?}"
         );
+    }
+
+    #[cfg(feature = "ocr")]
+    #[test]
+    #[ignore = "requires real external OCR model assets and SCREENWATCH_OCR_SMOKE_IMAGE"]
+    fn native_ocr_real_model_keeps_results_after_plan_eviction() {
+        let image_path = std::env::var_os("SCREENWATCH_OCR_SMOKE_IMAGE")
+            .map(PathBuf::from)
+            .expect("SCREENWATCH_OCR_SMOKE_IMAGE must point to a PNG smoke image");
+        let frame = RgbFrame::from_png_path(&image_path).unwrap();
+        let settings =
+            OcrSettings::from_env_and_data_dir(BuildFlavor::Full, crate::data_dir::user_data_dir());
+        let mut backend = create_ocr_backend(&settings);
+        let first = backend.recognize(&frame).unwrap();
+        assert!(!first.is_empty());
+        // More distinct detector shapes than the four cached plans. No resize
+        // or lossy transformation is applied to the original text pixels.
+        for padding in [64, 128, 192, 256, 320, 384] {
+            let height = frame.height + padding;
+            let mut padded = RgbFrame::new(
+                frame.width,
+                height,
+                vec![255; frame.width as usize * height as usize * 3],
+            )
+            .unwrap();
+            padded.pixels[..frame.pixels.len()].copy_from_slice(&frame.pixels);
+            assert!(!backend.recognize(&padded).unwrap().is_empty());
+        }
+        assert_eq!(backend.recognize(&frame).unwrap(), first);
+    }
+
+    #[cfg(feature = "ocr")]
+    #[test]
+    #[ignore = "requires real external OCR assets and a single-line SCREENWATCH_OCR_SMOKE_IMAGE"]
+    fn native_ocr_real_model_measures_recognition_plan_churn() {
+        let image_path = std::env::var_os("SCREENWATCH_OCR_SMOKE_IMAGE")
+            .map(PathBuf::from)
+            .expect("SCREENWATCH_OCR_SMOKE_IMAGE must point to a single-line PNG");
+        let source = RgbFrame::from_png_path(&image_path).unwrap();
+        let frames: Vec<_> = (1..=6)
+            .map(|line_count| {
+                // Keep detector dimensions fixed while varying recognition batch size.
+                let mut frame = RgbFrame::new(
+                    source.width,
+                    source.height * 6,
+                    vec![255; source.pixels.len() * 6],
+                )
+                .unwrap();
+                for line in 0..line_count {
+                    let offset = line * source.pixels.len();
+                    frame.pixels[offset..offset + source.pixels.len()]
+                        .copy_from_slice(&source.pixels);
+                }
+                frame
+            })
+            .collect();
+        let settings =
+            OcrSettings::from_env_and_data_dir(BuildFlavor::Full, crate::data_dir::user_data_dir());
+        let mut backend = create_ocr_backend(&settings);
+        let mut previous = Vec::new();
+        for round in 0..2 {
+            for (index, frame) in frames.iter().enumerate() {
+                let started = std::time::Instant::now();
+                let rows = backend.recognize(frame).unwrap();
+                let changing_ms = started.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(
+                    rows.len(),
+                    index + 1,
+                    "fixture must yield distinct batch sizes"
+                );
+                let started = std::time::Instant::now();
+                let repeated = backend.recognize(frame).unwrap();
+                let repeated_ms = started.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(repeated, rows, "cache reuse changed OCR results");
+                if round == 0 {
+                    previous.push(rows);
+                } else {
+                    assert_eq!(rows, previous[index], "plan eviction changed OCR results");
+                }
+                println!(
+                    "ocr_plan_churn round={round} regions={} changing_ms={changing_ms:.2} repeated_ms={repeated_ms:.2}",
+                    index + 1
+                );
+            }
+        }
     }
 
     fn empty_frame() -> RgbFrame {

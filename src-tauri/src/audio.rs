@@ -50,7 +50,10 @@ impl BeepRuntimeState {
         if self.beep_until.map(|until| now < until).unwrap_or(false) {
             return false;
         }
-        self.beep_until = Some(now + duration);
+        let Some(deadline) = now.checked_add(duration) else {
+            return false;
+        };
+        self.beep_until = Some(deadline);
         true
     }
 }
@@ -59,40 +62,43 @@ fn duration_from_seconds(seconds: f64) -> Option<Duration> {
     if !seconds.is_finite() || seconds <= 0.0 {
         return None;
     }
-    Some(Duration::from_secs_f64(seconds))
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 fn play_beep_for(duration: Duration, volume: i32) {
-    let deadline = Instant::now() + duration;
+    play_beep_with(duration, volume, play_wave_memory);
+}
+
+fn play_beep_with(duration: Duration, volume: i32, mut play: impl FnMut(&[u8]) -> bool) {
+    let Some(deadline) = Instant::now().checked_add(duration) else {
+        return;
+    };
     let step = Duration::from_millis(u64::from(DEFAULT_BEEP_MILLISECONDS));
     let silent = clamp_volume(volume) == 0;
     let wave = (!silent).then(|| beep_wave(volume));
     while Instant::now() < deadline {
-        if silent {
-            thread::sleep(step);
-            continue;
-        }
-        if let Some(wave) = wave.as_deref() {
-            play_wave_memory(wave);
+        // Successful synchronous playback already waits. A missing audio
+        // device can fail immediately and must not turn this into a busy loop.
+        if wave.as_deref().is_none_or(|wave| !play(wave)) {
+            thread::sleep(step.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 }
 
 #[cfg(windows)]
-fn play_wave_memory(wav: &[u8]) {
+fn play_wave_memory(wav: &[u8]) -> bool {
     use windows::{
         core::PCWSTR,
         Win32::Media::Audio::{PlaySoundW, SND_MEMORY},
     };
 
-    unsafe {
-        let _ = PlaySoundW(PCWSTR(wav.as_ptr() as *const u16), None, SND_MEMORY);
-    }
+    unsafe { PlaySoundW(PCWSTR(wav.as_ptr() as *const u16), None, SND_MEMORY).as_bool() }
 }
 
 #[cfg(not(windows))]
-fn play_wave_memory(_wav: &[u8]) {
+fn play_wave_memory(_wav: &[u8]) -> bool {
     thread::sleep(Duration::from_millis(u64::from(DEFAULT_BEEP_MILLISECONDS)));
+    true
 }
 
 #[cfg(test)]
@@ -106,10 +112,31 @@ mod tests {
         assert!(duration_from_seconds(0.0).is_none());
         assert!(duration_from_seconds(-1.0).is_none());
         assert!(duration_from_seconds(f64::NAN).is_none());
+        assert!(duration_from_seconds(1e300).is_none());
         assert_eq!(
             duration_from_seconds(0.25),
             Some(Duration::from_millis(250))
         );
+    }
+
+    #[test]
+    fn failed_audio_playback_yields_instead_of_busy_spinning() {
+        let duration = Duration::from_millis(20);
+        let started = Instant::now();
+        let mut calls = 0;
+        super::play_beep_with(duration, 100, |_| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, 1);
+        assert!(started.elapsed() >= duration);
+    }
+
+    #[test]
+    fn runtime_throttle_rejects_deadlines_that_overflow() {
+        let mut state = BeepRuntimeState::default();
+        assert!(!state.try_start(Instant::now(), Duration::MAX));
+        assert!(state.beep_until.is_none());
     }
 
     #[test]

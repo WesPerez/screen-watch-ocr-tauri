@@ -2,7 +2,7 @@ use crate::screen_capture::{
     bgra_top_down_to_rgb, capture_screen_region, CaptureError, CaptureRegion,
 };
 use screen_watch_core::detect::RgbFrame;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const VISIBLE_MODE_REPROBE_INTERVAL: u16 = 30;
 
@@ -20,6 +20,11 @@ pub struct WindowCaptureModeCache {
 }
 
 impl WindowCaptureModeCache {
+    pub fn retain_hwnds(&mut self, hwnds: impl IntoIterator<Item = isize>) {
+        let active: HashSet<_> = hwnds.into_iter().collect();
+        self.visible_hwnds.retain(|hwnd, _| active.contains(hwnd));
+    }
+
     #[cfg(test)]
     pub fn is_visible_mode(&self, hwnd: isize) -> bool {
         self.visible_hwnds.contains_key(&hwnd)

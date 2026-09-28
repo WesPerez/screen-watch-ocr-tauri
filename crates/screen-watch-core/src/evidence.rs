@@ -75,6 +75,11 @@ impl AlertCooldown {
         self.last_seen
             .insert((region.to_string(), target.to_string()), now_seconds);
     }
+
+    pub(crate) fn retain_unexpired(&mut self, now_seconds: f64, cooldown_seconds: f64) {
+        self.last_seen
+            .retain(|_, last| now_seconds - *last < cooldown_seconds);
+    }
 }
 
 pub fn alarm_paths(data_dir: impl AsRef<Path>, alarm: &AlarmConfig) -> AlarmPaths {
@@ -456,6 +461,22 @@ mod tests {
         assert!(!cooldown.allow("screen", "target", 12.0, 3.0));
         assert!(cooldown.allow("screen", "other", 12.0, 3.0));
         assert!(cooldown.allow("screen", "target", 13.1, 3.0));
+    }
+
+    #[test]
+    fn cooldown_cleanup_bounds_48_hours_of_changing_sources_without_resetting_live_entries() {
+        let mut cooldown = AlertCooldown::new();
+        for second in 0..48 * 60 * 60 {
+            let now = f64::from(second);
+            let source = format!("window:{second}");
+            assert!(cooldown.allow(&source, "target", now, 30.0));
+            cooldown.retain_unexpired(now, 30.0);
+            assert!(!cooldown.is_allowed(&source, "target", now + 29.0, 30.0));
+            assert!(cooldown.is_allowed(&source, "target", now + 30.0, 30.0));
+            assert!(cooldown.last_seen.len() <= 30);
+        }
+        cooldown.retain_unexpired(48.0 * 60.0 * 60.0 + 30.0, 30.0);
+        assert!(cooldown.last_seen.is_empty());
     }
 
     #[test]

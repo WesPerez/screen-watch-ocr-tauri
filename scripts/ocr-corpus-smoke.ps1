@@ -2,7 +2,8 @@ param(
     [string]$EnglishModelDir = "",
     [string]$ChineseModelDir = "",
     [string]$OutputDir = "",
-    [string]$ImageDir = ""
+    [string]$ImageDir = "",
+    [switch]$Release
 )
 
 $ErrorActionPreference = "Stop"
@@ -94,6 +95,7 @@ function Invoke-OcrSmokeCase {
         "-Expect",
         $Expect
     )
+    if ($Release) { $arguments += "-Release" }
     Push-Location $ProjectRootPath
     $oldErrorActionPreference = $ErrorActionPreference
     try {

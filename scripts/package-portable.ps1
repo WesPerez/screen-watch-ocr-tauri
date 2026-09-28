@@ -159,6 +159,14 @@ function Assert-PortablePackage {
         if (-not $buildInfoEntry) { throw "portable package is missing screen-watch-ocr-tauri.build-info.json" }
         if (-not $manifestEntry) { throw "portable package is missing portable-manifest.json" }
         if (-not $readmeEntry) { throw "portable package is missing README-portable.txt" }
+        if ($Flavor -eq "full") {
+            if (-not (Get-ZipEntry $archive $PackageBaseName "pure-onnx-ocr-LICENSE.txt")) {
+                throw "full portable package is missing the OCR dependency license"
+            }
+            if (-not (Get-ZipEntry $archive $PackageBaseName "pure-onnx-ocr-PATCH.md")) {
+                throw "full portable package is missing the OCR local patch notice"
+            }
+        }
         if ($exeEntry.Length -ne $ExpectedExeBytes) {
             throw "portable package exe bytes $($exeEntry.Length) did not match expected $ExpectedExeBytes"
         }
@@ -264,6 +272,10 @@ try {
     $exeItem = Get-Item -LiteralPath $exePath
     Copy-Item -LiteralPath $exePath -Destination (Join-Path $packageDir "screen-watch-ocr-tauri.exe")
     Copy-Item -LiteralPath (Get-BuildInfoPath $exePath) -Destination (Join-Path $packageDir "screen-watch-ocr-tauri.build-info.json")
+    if ($Flavor -eq "full") {
+        Copy-Item -LiteralPath (Join-Path $ProjectRootPath "vendor/pure-onnx-ocr/LICENSE") -Destination (Join-Path $packageDir "pure-onnx-ocr-LICENSE.txt")
+        Copy-Item -LiteralPath (Join-Path $ProjectRootPath "vendor/pure-onnx-ocr/SCREENWATCH_PATCH.md") -Destination (Join-Path $packageDir "pure-onnx-ocr-PATCH.md")
+    }
 
     $requiredModels = @(
         "det.onnx",

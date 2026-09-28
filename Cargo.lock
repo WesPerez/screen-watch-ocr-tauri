@@ -3165,8 +3165,6 @@ dependencies = [
 [[package]]
 name = "pure-onnx-ocr"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ea06888b3f92073d394b72cf1d48792abdb968baa0a92fdf822fd6f60b749d2"
 dependencies = [
  "geo-types",
  "i_overlay",

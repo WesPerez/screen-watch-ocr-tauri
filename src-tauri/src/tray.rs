@@ -63,9 +63,14 @@ impl TrayMonitoringPresentation {
 #[derive(Debug, Default)]
 pub struct TrayLifecycleState {
     available: AtomicBool,
+    monitoring: AtomicBool,
 }
 
 impl TrayLifecycleState {
+    fn monitoring_changed(&self, running: bool) -> bool {
+        self.monitoring.swap(running, Ordering::Relaxed) != running
+    }
+
     pub fn set_available(&self, available: bool) {
         self.available.store(available, Ordering::SeqCst);
     }
@@ -210,12 +215,33 @@ pub fn show_main_window(app: &AppHandle) {
 }
 
 pub fn update_monitoring_status(app: &AppHandle, running: bool) {
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+    if app.tray_by_id(TRAY_ID).is_none() {
         return;
-    };
-    let presentation = tray_monitoring_presentation(running);
-    let _ = tray.set_tooltip(Some(presentation.tooltip));
-    let _ = tray.set_icon(Some(presentation.icon_image()));
+    }
+    if !app
+        .state::<std::sync::Arc<TrayLifecycleState>>()
+        .monitoring_changed(running)
+    {
+        return;
+    }
+    let queued_app = app.clone();
+    // A worker can emit while holding the session lifecycle lock. Queue GUI
+    // work instead of waiting for it, and read the latest state when it runs so
+    // a delayed stop update cannot overwrite the next session's running icon.
+    let _ = app.run_on_main_thread(move || {
+        let Some(tray) = queued_app.tray_by_id(TRAY_ID) else {
+            return;
+        };
+        let Ok(snapshot) = queued_app
+            .state::<crate::monitor_session::MonitorSessionState>()
+            .snapshot()
+        else {
+            return;
+        };
+        let presentation = tray_monitoring_presentation(snapshot.running);
+        let _ = tray.set_tooltip(Some(presentation.tooltip));
+        let _ = tray.set_icon(Some(presentation.icon_image()));
+    });
 }
 
 pub fn tray_tooltip(monitoring: bool) -> &'static str {

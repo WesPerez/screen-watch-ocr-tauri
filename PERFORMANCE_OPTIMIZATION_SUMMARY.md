@@ -1,5 +1,9 @@
 # Monitoring Performance Changes
 
+The follow-up long-running audit, measurements and release validation are in
+[the 2026-09-28 audit](docs/PERFORMANCE_AUDIT_20260928.md). The dated verification
+below records the earlier 2026-09-07 release.
+
 ## Template Preparation
 
 `PreparedDetector` prepares resized grayscale templates once when it loads the
@@ -17,8 +21,9 @@ also reuses its waveform across repeated beeps.
 
 Monitoring uses `ScanEngine::scan_region_frame_cached` for template and OCR
 targets. Pixel-only configurations and one-shot scans use direct detection.
-Each engine caches the most recent successful detection for each region name.
-A cache hit requires the same region name, dimensions and every RGB byte.
+Each engine caches the most recent successful detection for each source identity.
+Screen regions use their region name; windows use their HWND independently of
+their display title. A cache hit requires the same identity, dimensions and every RGB byte.
 There is no hash or reuse between different regions, profiles or engines.
 
 The cache retains at most eight entries, at most 32 MiB of RGB pixels per frame,
@@ -52,10 +57,16 @@ then clears the requested target while recording is excluded.
 
 Stopping requests cancellation and closes the old sink before replacing it.
 A successful close drains its queue and rejects subsequent records, so a late
-old worker cannot restore cleared counts. Failed writes put the batch back for
-retry and return an error. Worker shutdown and sink destruction also attempt
+old worker cannot restore cleared counts. Pending hits are aggregated by target
+ID, so repeated hits do not grow the queue. Failed writes put the counts back for
+retry, apply the same three-second backoff, and return an error. Worker shutdown and sink destruction also attempt
 to flush. Normal stop waits up to 75 ms for the worker, restart up to 1.2 seconds,
-and exit up to five seconds. These are worker join allowances, not hard bounds
+and exit up to five seconds. An unfinished worker remains owned and blocks its
+replacement; the profile UI retries within a 30-second elapsed-time budget,
+including time spent in the backend, with at most 120 attempts and 250 ms between
+them. Each backend attempt can itself spend 1.2 seconds joining the old worker.
+An in-flight call is awaited rather than abandoned, so it can finish beyond the
+retry budget. These are worker join allowances, not hard bounds
 on synchronous lock acquisition or disk writes. Forced process termination can
 lose queued hits; batching does not provide crash-durable counters.
 
@@ -90,9 +101,10 @@ requires the full build and external models. No models are tracked or bundled.
 
 ## Performance Evidence Limits
 
-This change avoids repeated template resizing, detection on unchanged frames,
-profile writes and frontend gallery rebuilds. It does not establish a measured
-percentage reduction in production CPU usage or eliminate capture costs.
-Earlier single-run timings are omitted because they do not provide a controlled
-before/after comparison for this final changeset. Animated sources may benefit
-less than stable sources, and cache budgets do not cap total process memory.
+The 2026-09-28 audit adds controlled static-window before/after CPU measurements,
+production-template benchmarks on synthetic frames, real-model cache reuse and
+eviction checks, and isolated monitoring resource sampling. Its scope and raw
+evidence locations are recorded in the linked audit. These measurements do not
+establish a universal production CPU improvement or eliminate capture costs.
+Animated sources may benefit less than stable sources, and cache budgets do not
+cap total process memory.

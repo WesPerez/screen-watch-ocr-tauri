@@ -67,10 +67,14 @@ if (result.status === 0) {
   );
 
   if (flavor === "lite") {
-    const deliveryDir = "release-single";
+    const deliveryDir = process.env.SCREENWATCH_DELIVERY_DIR || "release-single";
     const deliveryPath = join(deliveryDir, "ScreenWatchOCRTauri.exe");
     mkdirSync(deliveryDir, { recursive: true });
     copyFileSync(exePath, deliveryPath);
+    writeFileSync(
+      join(deliveryDir, "ScreenWatchOCRTauri.build-info.json"),
+      `${JSON.stringify({ ...buildInfo, executable: "ScreenWatchOCRTauri.exe" }, null, 2)}\n`,
+    );
     const deliverySha256 = createHash("sha256")
       .update(readFileSync(deliveryPath))
       .digest("hex");

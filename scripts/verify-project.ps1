@@ -19,14 +19,19 @@ $ErrorActionPreference = "Stop"
 $ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRootPath = (Resolve-Path (Join-Path $ScriptRoot "..")).Path
 $TauriExe = Join-Path $ProjectRootPath "target\release\screen-watch-ocr-tauri.exe"
-$ReleaseSingleDir = Join-Path $ProjectRootPath "release-single"
+$deliveryDirectory = if ($env:SCREENWATCH_DELIVERY_DIR) { $env:SCREENWATCH_DELIVERY_DIR } else { "release-single" }
+$ReleaseSingleDir = if ([IO.Path]::IsPathRooted($deliveryDirectory)) {
+    [IO.Path]::GetFullPath($deliveryDirectory)
+} else {
+    [IO.Path]::GetFullPath((Join-Path $ProjectRootPath $deliveryDirectory))
+}
 $ReleaseSingleExe = Join-Path $ReleaseSingleDir "ScreenWatchOCRTauri.exe"
 $expectedDeliveryExe = ""
 
-$MinimumRustCoreTests = 143
-$MinimumTauriTests = 118
+$MinimumRustCoreTests = 146
+$MinimumTauriTests = 122
 $MinimumOcrFeatureTests = 28
-$MinimumFrontendTests = 106
+$MinimumFrontendTests = 112
 $MaxTauriLiteExeBytes = 15728640
 
 $desktopSmokeGates = @(
@@ -55,7 +60,9 @@ $requiredWorkspaceGateTests = @(
 ) + $desktopSmokeGateFilters
 $requiredOcrFeatureGateTests = @(
     "native_ocr_real_model_probe_initializes_from_external_assets",
-    "native_ocr_real_model_recognizes_smoke_png"
+    "native_ocr_real_model_recognizes_smoke_png",
+    "native_ocr_real_model_keeps_results_after_plan_eviction",
+    "native_ocr_real_model_measures_recognition_plan_churn"
 )
 $ocrDependencyTreeCrates = @("pure-onnx-ocr", "tract-onnx")
 
@@ -259,10 +266,18 @@ function Assert-DeliveryArtifact {
         return $null
     }
 
-    $entries = @(Get-ChildItem -LiteralPath $DeliveryDir -Force -Recurse)
+    # Versioned delivery subdirectories can coexist with an executable still in use.
+    $allowedFiles = @("ScreenWatchOCRTauri.exe", "ScreenWatchOCRTauri.build-info.json", "ScreenWatchOCRTauri-lite-setup.exe")
+    $unexpectedFiles = @(Get-ChildItem -LiteralPath $DeliveryDir -Force -File | Where-Object { $_.Name -notin $allowedFiles })
     $deliveryItem = if (Test-Path -LiteralPath $DeliveryExe) { Get-Item -LiteralPath $DeliveryExe } else { $null }
-    if ($entries.Count -ne 1 -or $null -eq $deliveryItem -or $deliveryItem.PSIsContainer) {
-        throw "release-single must contain only ScreenWatchOCRTauri.exe"
+    if ($null -eq $deliveryItem -or $deliveryItem.PSIsContainer) {
+        throw "Delivery executable is missing at $DeliveryExe"
+    }
+    if ($unexpectedFiles.Count -gt 0) {
+        throw "Unexpected delivery files in ${DeliveryDir}: $($unexpectedFiles.Name -join ', ')"
+    }
+    if ($Required -or (Test-Path -LiteralPath (Get-BuildInfoPath $DeliveryExe))) {
+        $null = Assert-ReleaseBuildInfo -ExePath $DeliveryExe -Flavor "lite"
     }
 
     Assert-LiteExeSize -TauriBytes $deliveryItem.Length -MaxBytes $MaxTauriLiteExeBytes
@@ -347,6 +362,14 @@ $ocrPassed = Get-FirstCargoPassedCount $ocrOutput
 Assert-MinimumCount "Rust OCR feature test" $ocrPassed $MinimumOcrFeatureTests
 Assert-OutputContainsNames "Rust OCR real-model gate" $ocrOutput $requiredOcrFeatureGateTests
 $summary.ocrFeatureTests = "$ocrPassed passed"
+
+Invoke-CheckedStep -Name "Compile vendored OCR plan cache tests" -WorkingDirectory $ProjectRootPath -Script {
+    rustc --edition=2021 --test vendor/pure-onnx-ocr/src/plan_cache.rs -o target/ocr-plan-cache-tests.exe
+}
+Invoke-CheckedStep -Name "Bounded OCR plan cache and eviction tests" -WorkingDirectory $ProjectRootPath -Script {
+    & (Join-Path $ProjectRootPath "target/ocr-plan-cache-tests.exe")
+}
+$summary.ocrPlanCacheTests = "passed"
 
 $liteDependencyTreeOutput = Invoke-CapturedStep -Name "Tauri default/lite OCR dependency tree" -WorkingDirectory $ProjectRootPath -Script {
     cargo tree -p screen-watch-ocr-tauri

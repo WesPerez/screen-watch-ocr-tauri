@@ -37,10 +37,11 @@ use screen_watch_core::{
         add_profile_template_frames_at, add_profile_template_pngs_at,
         clear_profile_target_hit_count_at, clear_profile_targets_at, normalize_profile_file_at,
         profile_path, profile_watch_config_at, read_profile_at, read_profile_state_at,
-        record_profile_hits_at, remove_profile_target_at, reorder_profile_target_at,
-        save_last_profile_at, save_max_alerts_at, save_profile_sources_at, screenshots_dir,
-        set_profile_target_enabled_at, toggle_all_profile_targets_at, AddTemplateImagesResult,
-        ProfileReadResult, ProfileSourcesSaveResult, ProfileStateResult, ProfileTargetsEditResult,
+        record_profile_hit_counts_at, record_profile_hits_at, remove_profile_target_at,
+        reorder_profile_target_at, save_last_profile_at, save_max_alerts_at,
+        save_profile_sources_at, screenshots_dir, set_profile_target_enabled_at,
+        toggle_all_profile_targets_at, AddTemplateImagesResult, ProfileReadResult,
+        ProfileSourcesSaveResult, ProfileStateResult, ProfileTargetsEditResult,
         ProfileTargetsEnabledResult, ProfileWatchConfigOptions, PROFILE_COUNT,
     },
     scan::{ScanEngine, ScanFrameResult},
@@ -50,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use startup::{unsupported_status, StartupManager, StartupStatus};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::Path,
     path::PathBuf,
     sync::{
@@ -182,17 +183,31 @@ fn resolve_config_text_window_sources(text: String) -> Result<WindowSourceResolu
     ))
 }
 
+// WebView2 invokes synchronous commands on its UI thread. Keep capture, OCR,
+// filesystem work and worker joins off that thread and off the async executor.
+async fn run_blocking_command<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(operation)
+        .await
+        .map_err(|error| format!("background command failed: {error}"))?
+}
+
 #[tauri::command]
-fn scan_config_text_once(
+async fn scan_config_text_once(
     window: tauri::Window,
-    beep_state: tauri::State<'_, AlarmBeepState>,
     text: String,
     base_dir: Option<String>,
 ) -> Result<OneShotScanResult, String> {
-    let config = WatchConfig::from_json_str(&text).map_err(|err| err.to_string())?;
-    config.validate().map_err(|err| err.to_string())?;
-    let base_dir = base_dir.map(PathBuf::from).unwrap_or_else(user_data_dir);
-    scan_watch_config_once(&window, beep_state.inner(), config, base_dir)
+    run_blocking_command(move || {
+        let app = window.app_handle().clone();
+        let beep_state = app.state::<AlarmBeepState>();
+        let config = WatchConfig::from_json_str(&text).map_err(|err| err.to_string())?;
+        config.validate().map_err(|err| err.to_string())?;
+        let base_dir = base_dir.map(PathBuf::from).unwrap_or_else(user_data_dir);
+        scan_watch_config_once(&window, beep_state.inner(), config, base_dir)
+    })
+    .await
 }
 
 fn scan_watch_config_once(
@@ -258,17 +273,21 @@ fn scan_engine_for(
 }
 
 #[tauri::command]
-fn start_monitoring_session(
+async fn start_monitoring_session(
     window: tauri::Window,
-    state: tauri::State<'_, MonitorSessionState>,
-    beep_state: tauri::State<'_, AlarmBeepState>,
     text: String,
     base_dir: Option<String>,
 ) -> Result<MonitorSessionSnapshot, String> {
-    let config = WatchConfig::from_json_str(&text).map_err(|err| err.to_string())?;
-    config.validate().map_err(|err| err.to_string())?;
-    let base_dir = base_dir.map(PathBuf::from).unwrap_or_else(user_data_dir);
-    start_monitoring_with_config(window, state, beep_state, config, base_dir)
+    run_blocking_command(move || {
+        let app = window.app_handle().clone();
+        let state = app.state::<MonitorSessionState>();
+        let beep_state = app.state::<AlarmBeepState>();
+        let config = WatchConfig::from_json_str(&text).map_err(|err| err.to_string())?;
+        config.validate().map_err(|err| err.to_string())?;
+        let base_dir = base_dir.map(PathBuf::from).unwrap_or_else(user_data_dir);
+        start_monitoring_with_config(window, state, beep_state, config, base_dir)
+    })
+    .await
 }
 
 fn start_monitoring_with_config(
@@ -306,20 +325,21 @@ fn start_monitoring_with_config_and_hit_sink(
 }
 
 #[tauri::command]
-fn stop_monitoring_session(
-    window: tauri::Window,
-    state: tauri::State<'_, MonitorSessionState>,
-) -> Result<MonitorSessionSnapshot, String> {
-    let snapshot = state.stop()?;
-    tray::update_monitoring_status(window.app_handle(), snapshot.running);
-    Ok(snapshot)
+async fn stop_monitoring_session(window: tauri::Window) -> Result<MonitorSessionSnapshot, String> {
+    run_blocking_command(move || {
+        let app = window.app_handle().clone();
+        let snapshot = app.state::<MonitorSessionState>().stop()?;
+        tray::update_monitoring_status(&app, snapshot.running);
+        Ok(snapshot)
+    })
+    .await
 }
 
 #[tauri::command]
-fn monitoring_session_status(
-    state: tauri::State<'_, MonitorSessionState>,
+async fn monitoring_session_status(
+    app: tauri::AppHandle,
 ) -> Result<MonitorSessionSnapshot, String> {
-    state.snapshot()
+    run_blocking_command(move || app.state::<MonitorSessionState>().snapshot()).await
 }
 
 #[tauri::command]
@@ -876,42 +896,50 @@ fn build_profile_watch_config(
 }
 
 #[tauri::command]
-fn scan_profile_once(
+async fn scan_profile_once(
     window: tauri::Window,
-    beep_state: tauri::State<'_, AlarmBeepState>,
     profile_number: u32,
     options: ProfileWatchConfigOptions,
 ) -> Result<OneShotScanResult, String> {
-    let (data_dir, path) = checked_profile_path(profile_number)?;
-    let config =
-        profile_watch_config_at(&path, &data_dir, options).map_err(|err| err.to_string())?;
-    let result = scan_watch_config_once(&window, beep_state.inner(), config, data_dir)?;
-    let target_ids = one_shot_alerted_target_ids(&result);
-    if !target_ids.is_empty() {
-        record_profile_hits_at(path, &target_ids).map_err(|err| err.to_string())?;
-    }
-    Ok(result)
+    run_blocking_command(move || {
+        let app = window.app_handle().clone();
+        let beep_state = app.state::<AlarmBeepState>();
+        let (data_dir, path) = checked_profile_path(profile_number)?;
+        let config =
+            profile_watch_config_at(&path, &data_dir, options).map_err(|err| err.to_string())?;
+        let result = scan_watch_config_once(&window, beep_state.inner(), config, data_dir)?;
+        let target_ids = one_shot_alerted_target_ids(&result);
+        if !target_ids.is_empty() {
+            record_profile_hits_at(path, &target_ids).map_err(|err| err.to_string())?;
+        }
+        Ok(result)
+    })
+    .await
 }
 
 #[tauri::command]
-fn start_profile_monitoring_session(
+async fn start_profile_monitoring_session(
     window: tauri::Window,
-    state: tauri::State<'_, MonitorSessionState>,
-    beep_state: tauri::State<'_, AlarmBeepState>,
     profile_number: u32,
     options: ProfileWatchConfigOptions,
 ) -> Result<MonitorSessionSnapshot, String> {
-    let (data_dir, path) = checked_profile_path(profile_number)?;
-    let config =
-        profile_watch_config_at(&path, &data_dir, options).map_err(|err| err.to_string())?;
-    start_monitoring_with_config_and_hit_sink(
-        window,
-        state,
-        beep_state,
-        config,
-        data_dir,
-        Some(Arc::new(ProfileHitSink::new(path))),
-    )
+    run_blocking_command(move || {
+        let app = window.app_handle().clone();
+        let state = app.state::<MonitorSessionState>();
+        let beep_state = app.state::<AlarmBeepState>();
+        let (data_dir, path) = checked_profile_path(profile_number)?;
+        let config =
+            profile_watch_config_at(&path, &data_dir, options).map_err(|err| err.to_string())?;
+        start_monitoring_with_config_and_hit_sink(
+            window,
+            state,
+            beep_state,
+            config,
+            data_dir,
+            Some(Arc::new(ProfileHitSink::new(path))),
+        )
+    })
+    .await
 }
 
 fn one_shot_alerted_target_ids(result: &OneShotScanResult) -> Vec<String> {
@@ -1443,7 +1471,7 @@ struct TauriMonitorEventSink {
 struct ProfileHitSink {
     path: PathBuf,
     operation_lock: Mutex<()>,
-    pending: Mutex<Vec<String>>,
+    pending: Mutex<HashMap<String, u64>>,
     last_flush: Mutex<Option<Instant>>,
     closed: AtomicBool,
 }
@@ -1455,14 +1483,14 @@ impl ProfileHitSink {
         Self {
             path,
             operation_lock: Mutex::new(()),
-            pending: Mutex::new(Vec::new()),
+            pending: Mutex::new(HashMap::new()),
             last_flush: Mutex::new(None),
             closed: AtomicBool::new(false),
         }
     }
 
     fn flush_pending_locked(&self) -> Result<bool, String> {
-        let target_ids = {
+        let counts = {
             let mut pending = self
                 .pending
                 .lock()
@@ -1472,16 +1500,15 @@ impl ProfileHitSink {
             }
             std::mem::take(&mut *pending)
         };
-        match record_profile_hits_at(&self.path, &target_ids) {
-            Ok(changed) => {
-                if let Ok(mut last_flush) = self.last_flush.lock() {
-                    *last_flush = Some(Instant::now());
-                }
-                Ok(changed)
-            }
+        // Back off failed writes too, while retaining exact per-target counts.
+        if let Ok(mut last_flush) = self.last_flush.lock() {
+            *last_flush = Some(Instant::now());
+        }
+        match record_profile_hit_counts_at(&self.path, &counts) {
+            Ok(changed) => Ok(changed),
             Err(err) => {
                 if let Ok(mut pending) = self.pending.lock() {
-                    pending.splice(0..0, target_ids);
+                    *pending = counts;
                 }
                 Err(err.to_string())
             }
@@ -1505,10 +1532,16 @@ impl MonitorSessionHitSink for ProfileHitSink {
         if self.closed.load(Ordering::Acquire) {
             return Ok(false);
         }
-        self.pending
-            .lock()
-            .map_err(|_| "profile hit queue is poisoned".to_string())?
-            .extend(target_ids.iter().cloned());
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| "profile hit queue is poisoned".to_string())?;
+            for target_id in target_ids {
+                let count = pending.entry(target_id.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+        }
         let due = self
             .last_flush
             .lock()
@@ -1560,7 +1593,7 @@ impl MonitorSessionHitSink for ProfileHitSink {
         let result = clear();
         if result.is_ok() {
             if let Ok(mut pending) = self.pending.lock() {
-                pending.retain(|pending_id| pending_id != target_id);
+                pending.remove(target_id);
             }
         }
         result
@@ -1602,6 +1635,7 @@ pub fn run() {
     let tray_state_for_setup = Arc::clone(&tray_state);
     let tray_state_for_window_event = Arc::clone(&tray_state);
     let mut builder = tauri::Builder::default()
+        .manage(Arc::clone(&tray_state))
         .manage(MonitorSessionState::default())
         .manage(AlarmBeepState::default())
         .manage(PreviewCacheState::default())
@@ -1726,6 +1760,21 @@ fn migrate_legacy_data_for_current_exe() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocking_commands_run_off_the_caller_thread_and_preserve_errors() {
+        let caller = std::thread::current().id();
+        let worker = tauri::async_runtime::block_on(super::run_blocking_command(|| {
+            Ok(std::thread::current().id())
+        }))
+        .unwrap();
+        assert_ne!(caller, worker);
+        let error = tauri::async_runtime::block_on(super::run_blocking_command(|| {
+            Err::<(), _>("original command error".to_string())
+        }))
+        .unwrap_err();
+        assert_eq!(error, "original command error");
+    }
+
     use super::{
         capture_profile_source_frame_from_sources, concrete_windows_from_sources,
         core_monitors_from_listed, one_shot_alerted_target_ids, open_evidence_dir_at,
@@ -2214,6 +2263,49 @@ mod tests {
         let stored: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
         assert_eq!(stored["targets"][0]["hit_count"], json!(2));
+    }
+
+    #[test]
+    fn profile_hit_sink_bounds_48_hours_of_pending_hits_and_recovers_exact_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile.json");
+        fs::write(&profile, "invalid json").unwrap();
+        let sink = ProfileHitSink::new(profile.clone());
+        let ids = ["a".to_string(), "b".to_string()];
+        // 48 hours at eight ticks per second, without waiting on wall time.
+        let ticks = 48 * 60 * 60 * 8_u64;
+        assert!(sink.record(&ids).is_err());
+        let failed_at = *sink.last_flush.lock().unwrap();
+        assert!(!sink.record(&[]).unwrap());
+        assert_eq!(*sink.last_flush.lock().unwrap(), failed_at);
+        for tick in 1..ticks {
+            // Keep the retry window closed; failure and recovery are exercised
+            // explicitly rather than performing 48 hours of filesystem calls.
+            if tick % 1000 == 1 {
+                *sink.last_flush.lock().unwrap() = Some(std::time::Instant::now());
+            }
+            assert!(!sink.record(&ids).unwrap());
+        }
+        assert!(sink.flush().is_err());
+        {
+            let pending = sink.pending.lock().unwrap();
+            assert_eq!(pending.len(), 2);
+            assert!(pending.capacity() <= 8);
+            assert_eq!(pending["a"], ticks);
+            assert_eq!(pending["b"], ticks);
+        }
+        fs::write(
+            &profile,
+            r#"{"targets":[{"id":"a","hit_count":7},{"id":"b"}]}"#,
+        )
+        .unwrap();
+        sink.flush().unwrap();
+        sink.flush().unwrap();
+        assert!(sink.pending.lock().unwrap().is_empty());
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&profile).unwrap()).unwrap();
+        assert_eq!(stored["targets"][0]["hit_count"], json!(ticks + 7));
+        assert_eq!(stored["targets"][1]["hit_count"], json!(ticks));
     }
 
     #[test]

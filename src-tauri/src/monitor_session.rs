@@ -107,6 +107,7 @@ pub trait MonitorSessionHitSink: Send + Sync + 'static {
 
 #[derive(Default)]
 pub struct MonitorSessionState {
+    lifecycle: Mutex<()>,
     worker: Mutex<Option<MonitorWorker>>,
     snapshot: Arc<Mutex<MonitorSessionSnapshot>>,
     active_generation: Arc<AtomicU64>,
@@ -183,6 +184,10 @@ impl MonitorSessionState {
         hit_sink: Option<Arc<dyn MonitorSessionHitSink>>,
         event_sink: Arc<dyn MonitorSessionEventSink>,
     ) -> Result<MonitorSessionSnapshot, String> {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .map_err(|_| "monitor session lifecycle is poisoned".to_string())?;
         if sources.regions.is_empty()
             && sources.windows.is_empty()
             && sources.window_apps.is_empty()
@@ -194,7 +199,11 @@ impl MonitorSessionState {
             return Err(reason);
         }
         self.reap_finished_worker()?;
-        self.request_stop_current_worker(START_STOP_JOIN_GRACE, false)?;
+        if self.request_stop_current_worker(START_STOP_JOIN_GRACE)? {
+            return Err(
+                "previous monitoring scan is still stopping; retry after it finishes".to_string(),
+            );
+        }
 
         let poll_interval = poll_interval_duration(config.poll_interval_seconds);
         let min_idle = min_idle_duration(&config);
@@ -279,12 +288,20 @@ impl MonitorSessionState {
     }
 
     pub fn stop(&self) -> Result<MonitorSessionSnapshot, String> {
-        self.request_stop_current_worker(STOP_JOIN_GRACE, true)?;
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .map_err(|_| "monitor session lifecycle is poisoned".to_string())?;
+        self.request_stop_current_worker(STOP_JOIN_GRACE)?;
         self.snapshot()
     }
 
     pub fn stop_for_exit(&self) -> Result<MonitorSessionSnapshot, String> {
-        self.request_stop_current_worker(EXIT_JOIN_GRACE, true)?;
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .map_err(|_| "monitor session lifecycle is poisoned".to_string())?;
+        self.request_stop_current_worker(EXIT_JOIN_GRACE)?;
         self.snapshot()
     }
 
@@ -314,11 +331,7 @@ impl MonitorSessionState {
             .map_err(|_| "monitor session snapshot is poisoned".to_string())
     }
 
-    fn request_stop_current_worker(
-        &self,
-        join_grace: Duration,
-        retain_stopping_worker: bool,
-    ) -> Result<bool, String> {
+    fn request_stop_current_worker(&self, join_grace: Duration) -> Result<bool, String> {
         let worker = self
             .worker
             .lock()
@@ -343,13 +356,10 @@ impl MonitorSessionState {
         if let Some(worker) = worker {
             if let Some(worker) = join_worker_if_finished(worker, join_grace)? {
                 still_stopping = true;
-                if retain_stopping_worker {
-                    *self
-                        .worker
-                        .lock()
-                        .map_err(|_| "monitor session worker is poisoned".to_string())? =
-                        Some(worker);
-                }
+                *self
+                    .worker
+                    .lock()
+                    .map_err(|_| "monitor session worker is poisoned".to_string())? = Some(worker);
             }
         }
         mark_stopped(&self.snapshot)?;
@@ -357,28 +367,26 @@ impl MonitorSessionState {
     }
 
     fn reap_finished_worker(&self) -> Result<(), String> {
-        let should_reap = self
-            .worker
-            .lock()
-            .map_err(|_| "monitor session worker is poisoned".to_string())?
-            .as_ref()
-            .map(|worker| worker.handle.is_finished())
-            .unwrap_or(false);
-        if should_reap {
-            let worker = self
+        let worker = {
+            let mut slot = self
                 .worker
                 .lock()
-                .map_err(|_| "monitor session worker is poisoned".to_string())?
-                .take();
-            if let Some(worker) = worker {
-                let generation = worker.generation;
-                worker
-                    .handle
-                    .join()
-                    .map_err(|_| "monitor session thread panicked".to_string())?;
-                // Keep a failed final flush available for the next stop/start retry.
-                mark_stopped_if_active(&self.snapshot, &self.active_generation, generation)?;
+                .map_err(|_| "monitor session worker is poisoned".to_string())?;
+            if slot
+                .as_ref()
+                .is_some_and(|worker| worker.handle.is_finished())
+            {
+                slot.take()
+            } else {
+                None
             }
+        };
+        if let Some(worker) = worker {
+            let generation = worker.generation;
+            let joined = worker.handle.join();
+            // Keep a failed final flush available for the next stop/start retry.
+            mark_stopped_if_active(&self.snapshot, &self.active_generation, generation)?;
+            joined.map_err(|_| "monitor session thread panicked".to_string())?;
         }
         Ok(())
     }
@@ -422,14 +430,14 @@ fn monitor_loop(
         hit_sink,
         event_sink,
     } = options;
-    if !preserve_ocr_cadence {
-        enter_background_work_mode();
-    }
+    enter_background_work_mode();
     let mut window_modes = WindowCaptureModeCache::default();
     let mut busy_probe = BusyProcessProbe::new(busy_policy.clone());
+    let monotonic_clock = Instant::now();
     while !stop.load(Ordering::SeqCst) && active_generation.load(Ordering::SeqCst) == generation {
         let tick_started = Instant::now();
-        let clock = clock_now();
+        let mut clock = clock_now();
+        clock.now_seconds = monotonic_clock.elapsed().as_secs_f64();
         let mut tick_matches = 0usize;
         let mut tick_hits = 0usize;
         let mut tick_target_ids = Vec::new();
@@ -452,7 +460,9 @@ fn monitor_loop(
                 }
             }
         }
-        for window in sources.concrete_windows() {
+        let windows = sources.concrete_windows();
+        window_modes.retain_hwnds(windows.iter().filter_map(|window| window.hwnd));
+        for window in windows {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
@@ -660,7 +670,14 @@ fn scan_one_window(
     let name = window_source_name(window);
     let stamp = format!("{}-window-{}", clock.stamp, safe_name(&name));
     engine
-        .scan_region_frame_cached(&name, &frame, clock.now_seconds, &clock.time_text, &stamp)
+        .scan_source_frame_cached(
+            &format!("window:{hwnd}"),
+            &name,
+            &frame,
+            clock.now_seconds,
+            &clock.time_text,
+            &stamp,
+        )
         .map(Some)
         .map_err(|err| err.to_string())
 }
@@ -697,10 +714,18 @@ fn mark_stopped_if_active(
     active_generation: &AtomicU64,
     generation: u64,
 ) -> Result<Option<MonitorSessionSnapshot>, String> {
+    let mut status = snapshot
+        .lock()
+        .map_err(|_| "monitor session snapshot is poisoned".to_string())?;
     if active_generation.load(Ordering::SeqCst) != generation {
         return Ok(None);
     }
-    mark_stopped(snapshot)
+    if status.running {
+        status.running = false;
+        status.stopped_at = Some(clock_now().time_text);
+        return Ok(Some(status.clone()));
+    }
+    Ok(None)
 }
 
 fn started_event(snapshot: MonitorSessionSnapshot) -> MonitorSessionEvent {
@@ -1032,6 +1057,7 @@ mod tests {
             thread::sleep(Duration::from_millis(150));
         });
         let session = MonitorSessionState {
+            lifecycle: Mutex::new(()),
             worker: Mutex::new(Some(MonitorWorker {
                 stop,
                 handle,
@@ -1064,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn start_replaces_previous_worker_that_is_still_stopping() {
+    fn start_retains_previous_worker_until_it_finishes() {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let handle = thread::spawn(move || {
@@ -1074,6 +1100,7 @@ mod tests {
             thread::sleep(START_STOP_JOIN_GRACE + Duration::from_millis(75));
         });
         let session = MonitorSessionState {
+            lifecycle: Mutex::new(()),
             worker: Mutex::new(Some(MonitorWorker {
                 stop,
                 handle,
@@ -1092,7 +1119,7 @@ mod tests {
         )
         .unwrap();
 
-        let status = session
+        let error = session
             .start_sources_with_events(
                 config,
                 std::env::temp_dir(),
@@ -1109,10 +1136,10 @@ mod tests {
                 None,
                 Arc::new(TestEventSink),
             )
-            .unwrap();
+            .unwrap_err();
 
-        assert!(status.running);
-        assert!(status.generation > 1);
+        assert!(error.contains("still stopping"));
+        assert_eq!(session.active_generation.load(Ordering::SeqCst), 1);
         assert!(session.worker.lock().unwrap().is_some());
         assert!(!session.stop().unwrap().running);
     }

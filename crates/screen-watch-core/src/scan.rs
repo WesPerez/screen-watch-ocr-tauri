@@ -31,6 +31,12 @@ pub struct ScanEngine {
     ocr_backend: Box<dyn OcrBackend>,
     cached_matches: VecDeque<CachedFrameMatches>,
     cached_frame_bytes: usize,
+    last_cooldown_cleanup: Option<f64>,
+}
+
+struct ScanRegion<'a> {
+    key: &'a str,
+    name: &'a str,
 }
 
 const MAX_SCAN_CACHE_ENTRIES: usize = 8;
@@ -86,6 +92,7 @@ impl ScanEngine {
             ocr_backend,
             cached_matches: VecDeque::new(),
             cached_frame_bytes: 0,
+            last_cooldown_cleanup: None,
         })
     }
 
@@ -98,7 +105,17 @@ impl ScanEngine {
         stamp: &str,
     ) -> Result<ScanFrameResult, ScanError> {
         let matches = self.detect_frame(frame)?;
-        self.finish_scan(region, frame, matches, now_seconds, time_text, stamp)
+        self.finish_scan(
+            ScanRegion {
+                key: region,
+                name: region,
+            },
+            frame,
+            matches,
+            now_seconds,
+            time_text,
+            stamp,
+        )
     }
 
     pub fn scan_region_frame_cached(
@@ -109,12 +126,36 @@ impl ScanEngine {
         time_text: &str,
         stamp: &str,
     ) -> Result<ScanFrameResult, ScanError> {
+        self.scan_source_frame_cached(region, region, frame, now_seconds, time_text, stamp)
+    }
+
+    /// Keep display titles separate from source identity so renaming a window
+    /// neither invalidates unchanged pixels nor resets its alert cooldown.
+    pub fn scan_source_frame_cached(
+        &mut self,
+        source_key: &str,
+        region: &str,
+        frame: &RgbFrame,
+        now_seconds: f64,
+        time_text: &str,
+        stamp: &str,
+    ) -> Result<ScanFrameResult, ScanError> {
         let matches = if self.detector.has_expensive_targets() {
-            self.cached_detection(region, frame)?
+            self.cached_detection(source_key, frame)?
         } else {
             self.detect_frame(frame)?
         };
-        self.finish_scan(region, frame, matches, now_seconds, time_text, stamp)
+        self.finish_scan(
+            ScanRegion {
+                key: source_key,
+                name: region,
+            },
+            frame,
+            matches,
+            now_seconds,
+            time_text,
+            stamp,
+        )
     }
 
     fn detect_frame(&mut self, frame: &RgbFrame) -> Result<Vec<Match>, ScanError> {
@@ -189,17 +230,28 @@ impl ScanEngine {
 
     fn finish_scan(
         &mut self,
-        region: &str,
+        region: ScanRegion<'_>,
         frame: &RgbFrame,
         matches: Vec<Match>,
         now_seconds: f64,
         time_text: &str,
         stamp: &str,
     ) -> Result<ScanFrameResult, ScanError> {
+        if now_seconds.is_finite()
+            && self
+                .last_cooldown_cleanup
+                .is_none_or(|last| now_seconds - last >= 60.0)
+        {
+            self.cooldown
+                .retain_unexpired(now_seconds, self.config.cooldown_seconds);
+            self.evidence_cooldown
+                .retain_unexpired(now_seconds, self.config.evidence_cooldown_seconds());
+            self.last_cooldown_cleanup = Some(now_seconds);
+        }
         let mut alerted_matches = Vec::new();
         for item in &matches {
             if self.cooldown.allow(
-                region,
+                region.key,
                 &item.target_id,
                 now_seconds,
                 self.config.cooldown_seconds,
@@ -210,7 +262,7 @@ impl ScanEngine {
         let evidence_cooldown_seconds = self.config.evidence_cooldown_seconds();
         let should_write_evidence = alerted_matches.iter().any(|item| {
             self.evidence_cooldown.is_allowed(
-                region,
+                region.key,
                 &item.target_id,
                 now_seconds,
                 evidence_cooldown_seconds,
@@ -222,7 +274,7 @@ impl ScanEngine {
             let alert = write_alert_evidence(
                 &self.data_dir,
                 &self.config.alarm,
-                region,
+                region.name,
                 frame,
                 &alerted_matches,
                 time_text,
@@ -230,12 +282,12 @@ impl ScanEngine {
             )?;
             for item in &alerted_matches {
                 self.evidence_cooldown
-                    .record(region, &item.target_id, now_seconds);
+                    .record(region.key, &item.target_id, now_seconds);
             }
             Some(alert)
         };
         Ok(ScanFrameResult {
-            region: region.to_string(),
+            region: region.name.to_string(),
             matches,
             alerted_matches,
             alert,
@@ -566,6 +618,46 @@ mod tests {
             .scan_region_frame_cached("monitor", &frame, 2.0, "t2", "two")
             .unwrap();
 
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cached_window_scan_preserves_detection_and_cooldown_across_title_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let config = WatchConfig::from_json_str(
+            r#"{"cooldown_seconds":30,"targets":[{"kind":"ocr_text","id":"ready-id","name":"ready","text":"READY"}]}"#,
+        )
+        .unwrap();
+        let backend = CountingOcrBackend {
+            calls: Arc::clone(&calls),
+            rows: vec![OcrTextRow {
+                text: "READY".to_string(),
+                score: 1.0,
+                box_points: None,
+            }],
+        };
+        let mut engine =
+            ScanEngine::new_with_ocr_backend(config, tmp.path(), tmp.path(), Box::new(backend))
+                .unwrap();
+        let frame = frame_with_pixels(&[]);
+        let first = engine
+            .scan_source_frame_cached("window:42", "old title", &frame, 1.0, "t1", "one")
+            .unwrap();
+        let renamed = engine
+            .scan_source_frame_cached("window:42", "new title", &frame, 2.0, "t2", "two")
+            .unwrap();
+        assert_eq!(first.alerted_matches.len(), 1);
+        assert_eq!(renamed.region, "new title");
+        assert_eq!(renamed.matches, first.matches);
+        assert!(renamed.alerted_matches.is_empty());
+        assert!(renamed.alert.is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.cached_matches.len(), 1);
+        let expired = engine
+            .scan_source_frame_cached("window:42", "latest title", &frame, 61.0, "t3", "three")
+            .unwrap();
+        assert_eq!(expired.alerted_matches.len(), 1);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 

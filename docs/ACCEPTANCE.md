@@ -17,9 +17,10 @@ The command must complete with exit code `0` and enforce:
 - `npm run audit:project-contract`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo clippy -p screen-watch-core -p screen-watch-ocr-tauri --features ocr --all-targets -- -D warnings`
-- Rust workspace tests with at least 139 core and 112 Tauri passing tests
+- Rust workspace tests with at least 146 core and 122 Tauri passing tests
 - OCR feature tests with at least 28 passing tests
-- Frontend tests with at least 105 passing tests
+- Frontend tests with at least 112 passing tests
+- Vendored OCR plan-cache eviction and 48-hour sample-count stress tests
 - Frontend production build
 - Lite dependency tree excludes `pure-onnx-ocr` and `tract-onnx`
 - Full dependency tree includes `pure-onnx-ocr` and `tract-onnx`
@@ -59,16 +60,19 @@ single-instance wake, placement persistence, and two process restart cycles.
 WebView smoke output stays under ignored `target` paths and does not modify
 tracked documentation.
 
-The delivery directory must contain only `ScreenWatchOCRTauri.exe`, and its
-hash must match the current lite target release.
+The selected delivery directory contains `ScreenWatchOCRTauri.exe` and its
+`ScreenWatchOCRTauri.build-info.json` sidecar. Its hash must match the current
+lite target release and the sidecar. The optional `ScreenWatchOCRTauri-lite-setup.exe`
+installer is allowed; other top-level files are rejected. Versioned subdirectories
+are separate deliveries and are not inspected by this gate. Set
+`SCREENWATCH_DELIVERY_DIR` for both the build and verification when the default
+executable is still running.
 
 ## Current Deliverable
 
-- File: `release-single\ScreenWatchOCRTauri.exe`
-- Flavor: lite
-- Size: 5,970,944 bytes
-- SHA-256: `65834BBA2080771104FC44719EB1FC81B242A602C39738378FF9F70F24E0139D`
-- PE subsystem: WindowsGui (2)
+See [the current performance audit](PERFORMANCE_AUDIT_20260928.md) for the
+delivery paths, hashes and measured results. The existing running application
+can remain in the default directory while a new release is verified separately.
 
 ## Remaining Manual Boundaries
 

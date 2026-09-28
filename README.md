@@ -22,6 +22,9 @@ verification do not require any sibling project or external source checkout.
 
 ## Data Directory
 
+For measured CPU changes, long-running monitoring limits and reproduction commands,
+see the [2026-09-28 performance audit](docs/PERFORMANCE_AUDIT_20260928.md).
+
 Application data is stored under `ScreenWatchOCR`:
 
 - Windows: `%LOCALAPPDATA%\ScreenWatchOCR`
@@ -79,10 +82,10 @@ DOM IDs, package script entrypoints, and documented npm commands.
 
 Current automated baselines:
 
-- Rust core: at least 139 passing tests.
-- Tauri shell/backend: at least 112 passing tests.
+- Rust core: at least 146 passing tests.
+- Tauri shell/backend: at least 122 passing tests.
 - OCR feature subset: at least 28 passing tests.
-- Frontend behavior: at least 105 passing tests.
+- Frontend behavior: at least 112 passing tests.
 
 Additional self-contained gates:
 
@@ -105,8 +108,16 @@ Lite application and NSIS installer:
 npm run tauri:build:lite
 ```
 
-This also refreshes the single retained delivery executable at
-`release-single\ScreenWatchOCRTauri.exe`.
+This also refreshes the delivery executable at
+`release-single\ScreenWatchOCRTauri.exe` and its SHA-256 build-info sidecar.
+If that executable is running, choose a separate delivery directory for both
+the build and its verification:
+
+```powershell
+$env:SCREENWATCH_DELIVERY_DIR = "release-single/performance-20260928"
+npm run tauri:build:lite
+npm run verify -- -SkipRelease -RequireDeliveryArtifact
+```
 
 Full application with the optional OCR module linked:
 
@@ -173,5 +184,5 @@ npm run ocr:smoke -- -ModelDir "D:\Models\rapidocr" -Image ".\smoke.png" -Expect
 
 ## Current Delivery
 
-The current verified lite single-file application is documented in
-[docs/VERIFICATION_RUN_20260807.md](docs/VERIFICATION_RUN_20260807.md).
+The current performance release and its validation limits are documented in
+[docs/PERFORMANCE_AUDIT_20260928.md](docs/PERFORMANCE_AUDIT_20260928.md).

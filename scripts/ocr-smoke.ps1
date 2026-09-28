@@ -2,7 +2,8 @@ param(
     [string]$ModelDir = "",
     [string]$Image = "",
     [string]$Expect = "",
-    [switch]$SelfTestMissingModels
+    [switch]$SelfTestMissingModels,
+    [switch]$Release
 )
 
 $ErrorActionPreference = "Stop"
@@ -121,6 +122,8 @@ if ($SelfTestMissingModels) {
 $oldModelDir = $env:SCREENWATCH_OCR_MODEL_DIR
 $oldSmokeImage = $env:SCREENWATCH_OCR_SMOKE_IMAGE
 $oldSmokeExpect = $env:SCREENWATCH_OCR_SMOKE_EXPECT
+$cargoProfileArgs = @()
+if ($Release) { $cargoProfileArgs += "--release" }
 
 try {
     $effectiveModelDir = Get-EffectiveOcrModelDir
@@ -130,7 +133,7 @@ try {
     Invoke-CheckedStep `
         -Name "OCR real model probe" `
         -Script {
-            cargo test -p screen-watch-core --features ocr native_ocr_real_model_probe_initializes_from_external_assets -- --ignored
+            cargo test @cargoProfileArgs -p screen-watch-core --features ocr native_ocr_real_model_probe_initializes_from_external_assets -- --ignored
         }
 
     if ($Image -or $Expect) {
@@ -147,7 +150,7 @@ try {
         Invoke-CheckedStep `
             -Name "OCR real model recognition smoke" `
             -Script {
-                cargo test -p screen-watch-core --features ocr native_ocr_real_model_recognizes_smoke_png -- --ignored
+                cargo test @cargoProfileArgs -p screen-watch-core --features ocr native_ocr_real_model_recognizes_smoke_png -- --ignored
             }
     } else {
         Write-Host ""

@@ -1043,7 +1043,6 @@ fn find_template_best_gray_adaptive(
             return Some(hit);
         }
     }
-    let full_integral = frame_cache.integral_for_factor(1.0);
     let Some((factor, coarse_templates)) = coarse_plan(frame, template) else {
         return find_template_best_gray_in_region_cached(
             frame,
@@ -1052,7 +1051,7 @@ fn find_template_best_gray_adaptive(
             0,
             frame.width,
             frame.height,
-            full_integral,
+            frame_cache.integral_for_factor(1.0),
         );
     };
     let Some(coarse_frame) = frame_cache.frame_for_factor(factor) else {
@@ -1063,7 +1062,7 @@ fn find_template_best_gray_adaptive(
             0,
             frame.width,
             frame.height,
-            full_integral,
+            frame_cache.integral_for_factor(1.0),
         );
     };
     if coarse_templates.is_empty() {
@@ -1074,7 +1073,7 @@ fn find_template_best_gray_adaptive(
             0,
             frame.width,
             frame.height,
-            full_integral,
+            frame_cache.integral_for_factor(1.0),
         );
     }
 
@@ -1117,7 +1116,7 @@ fn find_template_best_gray_adaptive(
                 factor,
                 coarse_template.phase_x,
                 coarse_template.phase_y,
-                full_integral,
+                frame_cache.integral_for_factor(1.0),
             ) {
                 if best
                     .as_ref()
@@ -1718,8 +1717,8 @@ impl GrayFrame {
 
 struct GrayFrameCache {
     full: GrayFrame,
-    half: Option<GrayFrame>,
-    quarter: Option<GrayFrame>,
+    half: OnceLock<Option<GrayFrame>>,
+    quarter: OnceLock<Option<GrayFrame>>,
     full_integral: OnceLock<GrayFrameIntegral>,
     half_integral: OnceLock<GrayFrameIntegral>,
     quarter_integral: OnceLock<GrayFrameIntegral>,
@@ -1728,21 +1727,10 @@ struct GrayFrameCache {
 impl GrayFrameCache {
     fn from_rgb(frame: &RgbFrame) -> Self {
         let full = GrayFrame::from_rgb(frame);
-        let area = u64::from(full.width) * u64::from(full.height);
-        let half = if area >= COARSE_AREA {
-            full.resize_area_by(0.5)
-        } else {
-            None
-        };
-        let quarter = if area >= QUARTER_AREA {
-            full.resize_area_by(0.25)
-        } else {
-            None
-        };
         Self {
             full,
-            half,
-            quarter,
+            half: OnceLock::new(),
+            quarter: OnceLock::new(),
             full_integral: OnceLock::new(),
             half_integral: OnceLock::new(),
             quarter_integral: OnceLock::new(),
@@ -1757,9 +1745,21 @@ impl GrayFrameCache {
         if (factor - 1.0).abs() < f64::EPSILON {
             Some(&self.full)
         } else if (factor - 0.5).abs() < f64::EPSILON {
-            self.half.as_ref()
+            self.half
+                .get_or_init(|| self.resize_if_large_enough(0.5, COARSE_AREA))
+                .as_ref()
         } else if (factor - 0.25).abs() < f64::EPSILON {
-            self.quarter.as_ref()
+            self.quarter
+                .get_or_init(|| self.resize_if_large_enough(0.25, QUARTER_AREA))
+                .as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn resize_if_large_enough(&self, factor: f64, minimum_area: u64) -> Option<GrayFrame> {
+        if u64::from(self.full.width) * u64::from(self.full.height) >= minimum_area {
+            self.full.resize_area_by(factor)
         } else {
             None
         }
@@ -1772,13 +1772,13 @@ impl GrayFrameCache {
                     .get_or_init(|| GrayFrameIntegral::from_frame(&self.full)),
             )
         } else if (factor - 0.5).abs() < f64::EPSILON {
-            let frame = self.half.as_ref()?;
+            let frame = self.frame_for_factor(factor)?;
             Some(
                 self.half_integral
                     .get_or_init(|| GrayFrameIntegral::from_frame(frame)),
             )
         } else if (factor - 0.25).abs() < f64::EPSILON {
-            let frame = self.quarter.as_ref()?;
+            let frame = self.frame_for_factor(factor)?;
             Some(
                 self.quarter_integral
                     .get_or_init(|| GrayFrameIntegral::from_frame(frame)),
@@ -2124,6 +2124,28 @@ mod tests {
     };
     use crate::config::WatchConfig;
     use std::{fs::File, io::Cursor, path::Path, sync::Arc};
+
+    #[test]
+    fn exact_match_avoids_unused_pyramid_and_integral_allocations() {
+        let mut frame = RgbFrame::new(1280, 720, vec![0; 1280 * 720 * 3]).unwrap();
+        let pixels = vec![12, 31, 78, 22, 200, 190, 220, 31, 89, 99, 200, 43];
+        frame.pixels[..6].copy_from_slice(&pixels[..6]);
+        frame.pixels[1280 * 3..1280 * 3 + 6].copy_from_slice(&pixels[6..]);
+        let template = super::GrayFrame::from_rgb(&RgbFrame::new(2, 2, pixels).unwrap());
+        let cache = super::GrayFrameCache::from_rgb(&frame);
+        let hit = super::find_template_best_gray_adaptive(&cache, &template, Some(0.9)).unwrap();
+        assert_eq!(hit.box_xyxy, [0, 0, 2, 2]);
+        assert!(cache.half.get().is_none());
+        assert!(cache.quarter.get().is_none());
+        assert!(cache.full_integral.get().is_none());
+        assert!(cache.half_integral.get().is_none());
+        assert!(cache.quarter_integral.get().is_none());
+        let half = cache.frame_for_factor(0.5).unwrap();
+        let expected_half = cache.full().resize_area_by(0.5).unwrap();
+        assert_eq!(half.pixels, expected_half.pixels);
+        assert!(std::ptr::eq(half, cache.frame_for_factor(0.5).unwrap()));
+        assert!(cache.quarter.get().is_none());
+    }
 
     #[test]
     fn pixel_detection_matches_with_tolerance() {

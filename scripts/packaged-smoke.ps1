@@ -356,6 +356,8 @@ function Start-SmokeProcess {
     $psi.WorkingDirectory = Split-Path -Parent $ExePath
     $psi.UseShellExecute = $false
     $psi.EnvironmentVariables["LOCALAPPDATA"] = $LocalAppData
+    $psi.EnvironmentVariables["APPDATA"] = Join-Path $LocalAppData "Roaming"
+    $psi.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = Join-Path $LocalAppData "WebView2"
     $psi.EnvironmentVariables["SCREENWATCH_TAURI_SINGLE_INSTANCE_PORT"] = [string]$InstancePort
     return [Diagnostics.Process]::Start($psi)
 }
