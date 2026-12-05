@@ -39,6 +39,7 @@ const monitoringSoakMs = clampNumber(
   48 * 60 * 60 * 1000,
 );
 const changingSource = args.has("--changing-source");
+const previewContractGate = gateMode === "preview-contract";
 const hideAfterMs = valueArg("--hide-after-ms")
   ? clampNumber(numberArg("--hide-after-ms", 0), 0, monitoringSoakMs)
   : null;
@@ -1564,6 +1565,79 @@ async function runSourcePreviewGate() {
     partialState,
     restoredState,
     screenshots: [initialScreenshot, partialScreenshot, restoredScreenshot],
+  };
+  gateResults.source = result;
+  return result;
+}
+
+async function runPreviewContractGate() {
+  if (!changingSource) {
+    throw new Error("preview-contract requires --changing-source");
+  }
+  log("running changing-window preview contract gate");
+  const helper = await waitFor(async () => {
+    const windows = await evalJs("window.__TAURI_INTERNALS__.invoke('list_app_windows')");
+    return windows.find((item) => item.title?.includes(helperTitle)) || null;
+  }, "changing helper window enumerated", 20000, 250);
+
+  // Only raise our isolated helper. Window preview prefers visible desktop
+  // pixels, so another app covering the marker would invalidate this fixture.
+  await runPowershell(`
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class PreviewContractWindow {
+  [DllImport("user32.dll")]
+  public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+}
+"@
+[PreviewContractWindow]::SetWindowPos([IntPtr]::new(${Number(helper.hwnd)}), [IntPtr]::new(-1), 0, 0, 0, 0, 0x0013) | Out-Null
+`, "raise isolated changing helper");
+
+  const invokePreview = () => waitFor(() => evalJs(`window.__TAURI_INTERNALS__.invoke('capture_window_preview_cached', {
+    sourceKey: ${JSON.stringify(`contract:${helper.hwnd}`)},
+    hwnd: ${Number(helper.hwnd)}
+  })`), "window preview capture", 15000, 150);
+  const first = await invokePreview();
+  await sleep(1000);
+  const second = await invokePreview();
+  if (first.cached || second.cached) {
+    throw new Error(`changing window preview unexpectedly reused a stale image (cached: ${first.cached}, ${second.cached})`);
+  }
+  if (first.width < 2 || first.height < 2 || first.width !== second.width || first.height !== second.height || first.sourceSignature !== second.sourceSignature) {
+    throw new Error("window source geometry changed during content-only refresh");
+  }
+  const pngDimensions = async (dataUrl) => evalJs(`(() => {
+    const data = ${JSON.stringify(dataUrl)}.split(',')[1];
+    const bytes = Uint8Array.from(atob(data), (value) => value.charCodeAt(0));
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return [view.getUint32(16), view.getUint32(20)];
+  })()`);
+  const firstBitmap = await pngDimensions(first.dataUrl);
+  const secondBitmap = await pngDimensions(second.dataUrl);
+  if (firstBitmap[0] > 1280 || firstBitmap[1] > 720 || secondBitmap[0] > 1280 || secondBitmap[1] > 720) {
+    throw new Error(`preview bitmap exceeds 1280x720: ${firstBitmap} / ${secondBitmap}`);
+  }
+  if (first.dataUrl === second.dataUrl) {
+    throw new Error("preview bitmap did not change when the source window content was changing");
+  }
+  const monitor = await evalJs("window.__TAURI_INTERNALS__.invoke('list_monitors').then((items) => items.find((item) => !item.isVirtual && item.width > 1280 && item.height > 720))");
+  if (!monitor) throw new Error("preview-contract requires a monitor larger than 1280x720");
+  const screen = await waitFor(() => evalJs(`window.__TAURI_INTERNALS__.invoke('capture_screen_region_preview', {
+    left: ${monitor.left}, top: ${monitor.top}, width: ${monitor.width}, height: ${monitor.height}
+  })`), "large screen preview capture", 15000, 150);
+  const screenBitmap = await pngDimensions(screen.dataUrl);
+  if (screen.width !== monitor.width || screen.height !== monitor.height || screenBitmap[0] > 1280 || screenBitmap[1] > 720) {
+    throw new Error(`screen preview failed original-size/bitmap-size contract: ${screen.width}x${screen.height} / ${screenBitmap}`);
+  }
+  const result = {
+    status: "pass",
+    hwnd: helper.hwnd,
+    sourceSize: [first.width, first.height],
+    bitmapSize: [firstBitmap, secondBitmap],
+    screenSourceSize: [screen.width, screen.height],
+    screenBitmapSize: screenBitmap,
+    refreshedAfterSourceChange: true,
   };
   gateResults.source = result;
   return result;
@@ -3236,6 +3310,9 @@ async function main() {
   if (gateEnabled("source")) {
     await runSourcePreviewGate();
   }
+  if (previewContractGate) {
+    await runPreviewContractGate();
+  }
   if (gateEnabled("gallery")) {
     await runGalleryGate();
   }
@@ -3283,6 +3360,7 @@ async function main() {
     webviewVisualSmoke: "passed",
     resultPath,
     source: gateResults.source?.status || "skipped",
+    previewContract: previewContractGate ? gateResults.source?.status || "failed" : "skipped",
     gallery: gateResults.gallery?.status || "skipped",
     clipboard: gateResults.clipboard?.status || "skipped",
     scan: gateResults.scan?.status || "skipped",

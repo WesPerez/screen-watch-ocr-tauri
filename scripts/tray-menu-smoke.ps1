@@ -468,9 +468,23 @@ try {
     Write-Host "trayMenuSmokeVerified: True"
 } finally {
     $stoppedProcess = $stoppedProcess -or (Stop-SmokeProcess $process)
-    if (Test-Path -LiteralPath $smokeLocalAppData) {
-        Remove-Item -LiteralPath $smokeLocalAppData -Recurse -Force
-        $removedAppData = $true
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $cleanupPath = [IO.Path]::GetFullPath($smokeLocalAppData)
+    if ($cleanupPath -ne (Join-Path $tempRoot "screen-watch-ocr-tauri-tray-menu-smoke-$smokeId")) {
+        throw "unexpected tray smoke cleanup path: $cleanupPath"
+    }
+    # WebView2 may finish closing its profile after the app process has exited.
+    for ($attempt = 1; $attempt -le 20; $attempt++) {
+        try {
+            if (Test-Path -LiteralPath $cleanupPath) {
+                Remove-Item -LiteralPath $cleanupPath -Recurse -Force -ErrorAction Stop
+            }
+            $removedAppData = $true
+            break
+        } catch {
+            if ($attempt -eq 20) { throw }
+            Start-Sleep -Milliseconds 250
+        }
     }
     Write-Host "cleanupStoppedProcess: $stoppedProcess"
     Write-Host "cleanupRemovedAppData: $removedAppData"

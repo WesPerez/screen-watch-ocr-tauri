@@ -445,12 +445,28 @@ fn monitor_loop(
         if let Err(err) = sources.refresh_remembered_windows_if_due() {
             tick_error = Some(err);
         }
+        let mut cache_sources = sources
+            .regions
+            .iter()
+            .map(|region| region.name.clone())
+            .collect::<Vec<_>>();
+        let windows = sources.concrete_windows();
+        cache_sources.extend(
+            windows
+                .iter()
+                .filter_map(|window| window.hwnd)
+                .map(|hwnd| format!("window:{hwnd}")),
+        );
+        engine.retain_cached_sources(&cache_sources);
         for region in &sources.regions {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
             match scan_one_region(engine, region, &clock) {
                 Ok(result) => {
+                    if let Some(error) = &result.evidence_error {
+                        tick_error = Some(error.clone());
+                    }
                     tick_matches += result.matches.len();
                     tick_target_ids.extend(alerted_target_ids(&result));
                     tick_hits += result.alerted_matches.len();
@@ -460,7 +476,6 @@ fn monitor_loop(
                 }
             }
         }
-        let windows = sources.concrete_windows();
         window_modes.retain_hwnds(windows.iter().filter_map(|window| window.hwnd));
         for window in windows {
             if stop.load(Ordering::SeqCst) {
@@ -468,6 +483,9 @@ fn monitor_loop(
             }
             match scan_one_window(engine, window, &clock, &mut window_modes) {
                 Ok(Some(result)) => {
+                    if let Some(error) = &result.evidence_error {
+                        tick_error = Some(error.clone());
+                    }
                     tick_matches += result.matches.len();
                     tick_target_ids.extend(alerted_target_ids(&result));
                     tick_hits += result.alerted_matches.len();
@@ -1527,6 +1545,7 @@ mod tests {
             matches: vec![scan_match("raw")],
             alerted_matches: vec![scan_match("alert-a"), scan_match("alert-b")],
             alert: None,
+            evidence_error: None,
         };
 
         assert_eq!(alerted_target_ids(&result), vec!["alert-a", "alert-b"]);

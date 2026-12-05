@@ -7,7 +7,7 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const INSTANCE_HOST: &str = "127.0.0.1";
@@ -16,8 +16,8 @@ pub const INSTANCE_PORT_ENV: &str = "SCREENWATCH_TAURI_SINGLE_INSTANCE_PORT";
 pub const INSTANCE_COMMAND: &[u8] = b"ScreenWatchOCRTauri:show\n";
 pub const INSTANCE_ACK: &[u8] = b"ok\n";
 
-const LISTENER_IDLE_SLEEP: Duration = Duration::from_millis(20);
 const CONNECTION_TIMEOUT: Duration = Duration::from_millis(200);
+const LISTENER_IDLE_PARK: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 pub enum ClaimResult {
@@ -68,6 +68,8 @@ impl Drop for SingleInstanceGuard {
         self.stop.store(true, Ordering::SeqCst);
         if let Ok(mut join) = self.join.lock() {
             if let Some(handle) = join.take() {
+                // Wake immediately even if loopback networking is unavailable.
+                handle.thread().unpark();
                 let _ = handle.join();
             }
         }
@@ -145,9 +147,14 @@ fn run_listener(
 ) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _)) => handle_connection(stream, on_wake.as_ref()),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(LISTENER_IDLE_SLEEP);
+            Ok((stream, _)) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                handle_connection(stream, on_wake.as_ref());
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::park_timeout(LISTENER_IDLE_PARK);
             }
             Err(_) => break,
         }
@@ -160,7 +167,13 @@ fn handle_connection(mut stream: TcpStream, on_wake: &(dyn Fn() + Send + Sync)) 
 
     let mut message = Vec::with_capacity(INSTANCE_COMMAND.len());
     let mut byte = [0_u8; 1];
+    let started = Instant::now();
     while message.len() < 128 {
+        let remaining = CONNECTION_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut byte) {
             Ok(0) => break,
             Ok(_) => {
@@ -188,6 +201,21 @@ fn handle_connection(mut stream: TcpStream, on_wake: &(dyn Fn() + Send + Sync)) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_listener_drop_wakes_accept_without_show_callback() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = wakes.clone();
+        let guard = super::SingleInstanceGuard::listen(listener, move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+        .unwrap();
+        let started = std::time::Instant::now();
+        drop(guard);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     use super::{
         claim_single_instance_at, instance_addr_from_port_env, notify_existing_instance_at,
         ClaimResult, SingleInstanceGuard, INSTANCE_ACK, INSTANCE_COMMAND, INSTANCE_PORT,

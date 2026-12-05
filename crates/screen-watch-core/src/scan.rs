@@ -32,6 +32,7 @@ pub struct ScanEngine {
     cached_matches: VecDeque<CachedFrameMatches>,
     cached_frame_bytes: usize,
     last_cooldown_cleanup: Option<f64>,
+    last_evidence_failure: Option<(f64, String)>,
 }
 
 struct ScanRegion<'a> {
@@ -47,8 +48,6 @@ const MAX_SCAN_CACHE_BYTES: usize = 64 * 1024 * 1024;
 struct CachedFrameMatches {
     region: String,
     frame: RgbFrame,
-    width: u32,
-    height: u32,
     matches: Vec<Match>,
 }
 
@@ -60,6 +59,8 @@ pub struct ScanFrameResult {
     pub alerted_matches: Vec<Match>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alert: Option<AlertEvent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_error: Option<String>,
 }
 
 impl ScanEngine {
@@ -93,6 +94,7 @@ impl ScanEngine {
             cached_matches: VecDeque::new(),
             cached_frame_bytes: 0,
             last_cooldown_cleanup: None,
+            last_evidence_failure: None,
         })
     }
 
@@ -174,8 +176,8 @@ impl ScanEngine {
     ) -> Result<Vec<Match>, ScanError> {
         if let Some(index) = self.cached_matches.iter().position(|cached| {
             cached.region == region
-                && cached.width == frame.width
-                && cached.height == frame.height
+                && cached.frame.width == frame.width
+                && cached.frame.height == frame.height
                 && cached.frame.pixels == frame.pixels
         }) {
             let cached = self
@@ -188,42 +190,40 @@ impl ScanEngine {
         }
         let matches = self.detect_frame(frame)?;
         let bytes = frame.pixels.len();
-        if bytes <= MAX_SCAN_CACHE_FRAME_BYTES {
-            if let Some(index) = self
-                .cached_matches
-                .iter()
-                .position(|cached| cached.region == region)
-            {
-                if let Some(old) = self.cached_matches.remove(index) {
-                    self.cached_frame_bytes = self
-                        .cached_frame_bytes
-                        .saturating_sub(old.frame.pixels.len());
+        let old_index = self
+            .cached_matches
+            .iter()
+            .position(|cached| cached.region == region);
+        let old = old_index.and_then(|index| self.cached_matches.remove(index));
+        if let Some(old) = &old {
+            self.cached_frame_bytes = self
+                .cached_frame_bytes
+                .saturating_sub(old.frame.pixels.len());
+        }
+        // Admission control prevents a sequential scan larger than the budget
+        // from evicting every useful entry on each pass. Active resident sources
+        // keep their slots; monitoring explicitly releases removed sources.
+        if bytes <= MAX_SCAN_CACHE_FRAME_BYTES
+            && self.cached_matches.len() < MAX_SCAN_CACHE_ENTRIES
+            && self.cached_frame_bytes.saturating_add(bytes) <= MAX_SCAN_CACHE_BYTES
+        {
+            // Keep the old allocation only at the same size. Shrinking a Vec
+            // through clone_from would retain its previous, larger capacity.
+            let cached = if let Some(mut old) = old.filter(|old| old.frame.pixels.len() == bytes) {
+                old.frame.pixels.clone_from(&frame.pixels);
+                old.frame.width = frame.width;
+                old.frame.height = frame.height;
+                old.matches.clone_from(&matches);
+                old
+            } else {
+                CachedFrameMatches {
+                    region: region.to_string(),
+                    frame: frame.clone(),
+                    matches: matches.clone(),
                 }
-            }
-            while self.cached_matches.len() >= MAX_SCAN_CACHE_ENTRIES {
-                if let Some(old) = self.cached_matches.pop_back() {
-                    self.cached_frame_bytes = self
-                        .cached_frame_bytes
-                        .saturating_sub(old.frame.pixels.len());
-                }
-            }
-            while self.cached_frame_bytes.saturating_add(bytes) > MAX_SCAN_CACHE_BYTES {
-                if let Some(old) = self.cached_matches.pop_back() {
-                    self.cached_frame_bytes = self
-                        .cached_frame_bytes
-                        .saturating_sub(old.frame.pixels.len());
-                } else {
-                    break;
-                }
-            }
-            self.cached_matches.push_front(CachedFrameMatches {
-                region: region.to_string(),
-                frame: frame.clone(),
-                width: frame.width,
-                height: frame.height,
-                matches: matches.clone(),
-            });
-            self.cached_frame_bytes = self.cached_frame_bytes.saturating_add(bytes);
+            };
+            self.cached_matches.push_front(cached);
+            self.cached_frame_bytes += bytes;
         }
         Ok(matches)
     }
@@ -268,10 +268,16 @@ impl ScanEngine {
                 evidence_cooldown_seconds,
             )
         });
+        let mut evidence_error = None;
         let alert = if !should_write_evidence {
             None
+        } else if let Some((_, error)) = self.last_evidence_failure.as_ref().filter(|(last, _)| {
+            now_seconds.is_finite() && now_seconds >= *last && now_seconds - *last < 3.0
+        }) {
+            evidence_error = Some(error.clone());
+            None
         } else {
-            let alert = write_alert_evidence(
+            match write_alert_evidence(
                 &self.data_dir,
                 &self.config.alarm,
                 region.name,
@@ -279,19 +285,40 @@ impl ScanEngine {
                 &alerted_matches,
                 time_text,
                 stamp,
-            )?;
-            for item in &alerted_matches {
-                self.evidence_cooldown
-                    .record(region.key, &item.target_id, now_seconds);
+            ) {
+                Ok(alert) => {
+                    self.last_evidence_failure = None;
+                    for item in &alerted_matches {
+                        self.evidence_cooldown
+                            .record(region.key, &item.target_id, now_seconds);
+                    }
+                    Some(alert)
+                }
+                Err(error) => {
+                    let error = format!("failed to save evidence: {error}");
+                    self.last_evidence_failure = Some((now_seconds, error.clone()));
+                    evidence_error = Some(error);
+                    None
+                }
             }
-            Some(alert)
         };
         Ok(ScanFrameResult {
             region: region.name.to_string(),
             matches,
             alerted_matches,
             alert,
+            evidence_error,
         })
+    }
+
+    pub fn retain_cached_sources(&mut self, sources: &[String]) {
+        self.cached_matches
+            .retain(|entry| sources.iter().any(|source| source == &entry.region));
+        self.cached_frame_bytes = self
+            .cached_matches
+            .iter()
+            .map(|entry| entry.frame.pixels.len())
+            .sum();
     }
 
     pub fn alarm_config(&self) -> &AlarmConfig {
@@ -319,6 +346,40 @@ mod tests {
             Arc,
         },
     };
+
+    #[test]
+    fn evidence_failure_keeps_alerts_counts_and_retries_with_backoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blocked = tmp.path().join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let config = WatchConfig::from_json_str(r#"{
+            "cooldown_seconds": 0,
+            "alarm": {"save_dir":"blocked/shots", "jsonl":"alerts.jsonl"},
+            "targets": [{"kind":"pixel", "id":"red", "name":"red", "x":0, "y":0, "rgb":[255,0,0], "tolerance":0}]
+        }"#).unwrap();
+        let mut engine = ScanEngine::new(config, tmp.path(), tmp.path()).unwrap();
+        let frame = frame_with_pixels(&[(0, 0, [255, 0, 0])]);
+        let first = engine
+            .scan_region_frame("screen", &frame, 100.0, "t1", "one")
+            .unwrap();
+        assert_eq!(first.alerted_matches.len(), 1);
+        assert!(first.evidence_error.is_some());
+        assert!(first.alert.is_none());
+        fs::remove_file(&blocked).unwrap();
+        let backed_off = engine
+            .scan_region_frame("screen", &frame, 101.0, "t2", "two")
+            .unwrap();
+        assert_eq!(backed_off.alerted_matches.len(), 1);
+        assert!(backed_off.evidence_error.is_some());
+        assert!(!blocked.exists());
+        let recovered = engine
+            .scan_region_frame("screen", &frame, 103.0, "t3", "three")
+            .unwrap();
+        assert_eq!(recovered.alerted_matches.len(), 1);
+        assert!(recovered.evidence_error.is_none());
+        assert!(recovered.alert.is_some());
+        assert_eq!(jsonl_events(tmp.path()).len(), 1);
+    }
 
     #[test]
     fn scan_region_frame_detects_matches_and_writes_evidence_after_cooldown() {
@@ -473,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn evidence_write_failure_does_not_start_the_cooldown() {
+    fn evidence_write_failure_does_not_start_the_successful_evidence_cooldown() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("blocked-data-dir");
         fs::write(&data_dir, b"not a directory").unwrap();
@@ -491,13 +552,15 @@ mod tests {
         let mut engine = ScanEngine::new(config, tmp.path(), &data_dir).unwrap();
         let frame = frame_with_pixels(&[(0, 0, [255, 0, 0])]);
 
-        engine
+        let failed = engine
             .scan_region_frame("screen", &frame, 1.0, "t1", "blocked")
-            .unwrap_err();
+            .unwrap();
+        assert_eq!(failed.alerted_matches.len(), 1);
+        assert!(failed.evidence_error.is_some());
         fs::remove_file(&data_dir).unwrap();
         fs::create_dir(&data_dir).unwrap();
         let retry = engine
-            .scan_region_frame("screen", &frame, 2.0, "t2", "retry")
+            .scan_region_frame("screen", &frame, 4.0, "t2", "retry")
             .unwrap();
 
         assert!(retry.alert.is_some());
@@ -729,11 +792,24 @@ mod tests {
                 .unwrap();
             assert!(engine.cached_frame_bytes <= super::MAX_SCAN_CACHE_BYTES);
         }
-        assert_eq!(calls.load(Ordering::Relaxed), 8);
+        // Six 1440p frames fit. The last two are not admitted instead of
+        // evicting the first six and forcing a full miss on every scan pass.
+        assert_eq!(calls.load(Ordering::Relaxed), 10);
+        for index in 0..8 {
+            engine
+                .scan_region_frame_cached(&format!("monitor-{index}"), &frame, 3.0, "t3", "three")
+                .unwrap();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 12);
+        engine.retain_cached_sources(&["monitor-7".to_string()]);
+        assert_eq!(engine.cached_frame_bytes, 0);
         engine
-            .scan_region_frame_cached("monitor-0", &frame, 3.0, "t3", "three")
+            .scan_region_frame_cached("monitor-7", &frame, 4.0, "t4", "four")
             .unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 9);
+        engine
+            .scan_region_frame_cached("monitor-7", &frame, 5.0, "t5", "five")
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 13);
     }
 
     #[test]

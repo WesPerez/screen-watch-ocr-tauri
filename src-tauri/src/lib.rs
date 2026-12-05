@@ -1,5 +1,6 @@
 mod audio;
 mod clipboard_import;
+mod command_gate;
 mod dwm_preview;
 mod monitor_session;
 mod preview_cache;
@@ -92,7 +93,7 @@ struct ListedMonitor {
     is_virtual: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CapturePreview {
     width: u32,
@@ -123,6 +124,14 @@ struct OpenTargetFileResult {
 struct ProfileTargetThumbnail {
     path: String,
     data_url: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileTargetThumbnailItem {
+    index: usize,
+    thumbnail: Option<ProfileTargetThumbnail>,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,10 +205,13 @@ async fn run_blocking_command<T: Send + 'static>(
 #[tauri::command]
 async fn scan_config_text_once(
     window: tauri::Window,
+    gate: tauri::State<'_, command_gate::CommandGate>,
     text: String,
     base_dir: Option<String>,
 ) -> Result<OneShotScanResult, String> {
+    let permit = gate.try_enter()?;
     run_blocking_command(move || {
+        let _permit = permit;
         let app = window.app_handle().clone();
         let beep_state = app.state::<AlarmBeepState>();
         let config = WatchConfig::from_json_str(&text).map_err(|err| err.to_string())?;
@@ -473,26 +485,37 @@ fn concrete_windows_from_sources(
 }
 
 #[tauri::command]
-fn capture_screen_region_preview(
+async fn capture_screen_region_preview(
+    gate: tauri::State<'_, command_gate::PreviewGate>,
     left: i32,
     top: i32,
     width: u32,
     height: u32,
 ) -> Result<CapturePreview, String> {
-    let signature = screen_preview_signature(left, top, width, height);
-    let frame = capture_screen_region(CaptureRegion {
-        left,
-        top,
-        width,
-        height,
+    let permit = gate
+        .0
+        .try_enter()
+        .map_err(|_| "a preview capture is already running".to_string())?;
+    run_blocking_command(move || {
+        let _permit = permit;
+        let signature = screen_preview_signature(left, top, width, height);
+        let frame = capture_screen_region(CaptureRegion {
+            left,
+            top,
+            width,
+            height,
+        })
+        .map_err(|err| err.to_string())?;
+        capture_preview_from_frame(frame, signature, false)
     })
-    .map_err(|err| err.to_string())?;
-    capture_preview_from_frame(frame, signature, false)
+    .await
 }
 
+#[allow(clippy::too_many_arguments)] // Preserve the existing flat preview IPC arguments.
 #[tauri::command]
-fn capture_screen_region_preview_cached(
-    preview_cache: tauri::State<'_, PreviewCacheState>,
+async fn capture_screen_region_preview_cached(
+    window: tauri::Window,
+    gate: tauri::State<'_, command_gate::PreviewGate>,
     source_key: Option<String>,
     left: i32,
     top: i32,
@@ -500,52 +523,88 @@ fn capture_screen_region_preview_cached(
     height: u32,
     force_refresh: Option<bool>,
 ) -> Result<CapturePreview, String> {
-    let key = screen_preview_key(source_key, left, top, width, height);
-    let signature = screen_preview_signature(left, top, width, height);
-    let capture_region = CaptureRegion {
-        left,
-        top,
-        width,
-        height,
-    };
-    let capture = || capture_screen_region(capture_region).map_err(|err| err.to_string());
-    let (frame, cached) = if force_refresh.unwrap_or(false) {
-        preview_cache.refresh_frame(key, signature.clone(), capture)?
-    } else {
-        preview_cache.frame_for(key, signature.clone(), capture)?
-    };
-    capture_preview_from_frame(frame, signature, cached)
+    let permit = gate
+        .0
+        .try_enter()
+        .map_err(|_| "a preview capture is already running".to_string())?;
+    run_blocking_command(move || {
+        let _permit = permit;
+        let app = window.app_handle();
+        let cache = app.state::<PreviewCacheState>();
+        let key = screen_preview_key(source_key, left, top, width, height);
+        let signature = screen_preview_signature(left, top, width, height);
+        cache.preview_for(
+            key,
+            signature.clone(),
+            force_refresh.unwrap_or(false),
+            || {
+                let frame = capture_screen_region(CaptureRegion {
+                    left,
+                    top,
+                    width,
+                    height,
+                })
+                .map_err(|err| err.to_string())?;
+                capture_preview_from_frame(frame, signature, false)
+            },
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn capture_window_preview(hwnd: isize) -> Result<CapturePreview, String> {
-    let rect = window_capture::window_rect(hwnd)
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| "window preview is unavailable".to_string())?;
-    let signature = window_preview_signature(hwnd, rect.left, rect.top, rect.width, rect.height);
-    let frame = window_capture::capture_window_preview(hwnd)
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| "window preview is unavailable".to_string())?;
-    capture_preview_from_frame(frame, signature, false)
+async fn capture_window_preview(
+    gate: tauri::State<'_, command_gate::PreviewGate>,
+    hwnd: isize,
+) -> Result<CapturePreview, String> {
+    let permit = gate
+        .0
+        .try_enter()
+        .map_err(|_| "a preview capture is already running".to_string())?;
+    run_blocking_command(move || {
+        let _permit = permit;
+        let rect = window_capture::window_rect(hwnd)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "window preview is unavailable".to_string())?;
+        let signature =
+            window_preview_signature(hwnd, rect.left, rect.top, rect.width, rect.height);
+        let frame = window_capture::capture_window_preview(hwnd)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "window preview is unavailable".to_string())?;
+        capture_preview_from_frame(frame, signature, false)
+    })
+    .await
 }
 
 #[tauri::command]
-fn capture_window_preview_cached(
-    preview_cache: tauri::State<'_, PreviewCacheState>,
+async fn capture_window_preview_cached(
+    window: tauri::Window,
+    gate: tauri::State<'_, command_gate::PreviewGate>,
     source_key: Option<String>,
     hwnd: isize,
 ) -> Result<CapturePreview, String> {
-    let rect = window_capture::window_rect(hwnd)
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| "window preview is unavailable".to_string())?;
-    let key = window_preview_key(source_key, hwnd);
-    let signature = window_preview_signature(hwnd, rect.left, rect.top, rect.width, rect.height);
-    let (frame, cached) = preview_cache.frame_for(key, signature.clone(), || {
-        window_capture::capture_window_preview(hwnd)
+    let permit = gate
+        .0
+        .try_enter()
+        .map_err(|_| "a preview capture is already running".to_string())?;
+    run_blocking_command(move || {
+        let _permit = permit;
+        let app = window.app_handle();
+        let cache = app.state::<PreviewCacheState>();
+        let rect = window_capture::window_rect(hwnd)
             .map_err(|err| err.to_string())?
-            .ok_or_else(|| "window preview is unavailable".to_string())
-    })?;
-    capture_preview_from_frame(frame, signature, cached)
+            .ok_or_else(|| "window preview is unavailable".to_string())?;
+        let key = window_preview_key(source_key, hwnd);
+        let signature =
+            window_preview_signature(hwnd, rect.left, rect.top, rect.width, rect.height);
+        cache.preview_for(key, signature.clone(), false, || {
+            let frame = window_capture::capture_window_preview(hwnd)
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| "window preview is unavailable".to_string())?;
+            capture_preview_from_frame(frame, signature, false)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -603,14 +662,32 @@ fn capture_preview_from_frame(
     source_signature: String,
     cached: bool,
 ) -> Result<CapturePreview, String> {
+    let width = frame.width;
+    let height = frame.height;
+    let frame = preview_sized_frame(frame)?;
     let png = frame_to_png_bytes(&frame).map_err(|err| err.to_string())?;
     Ok(CapturePreview {
-        width: frame.width,
-        height: frame.height,
+        width,
+        height,
         data_url: format!("data:image/png;base64,{}", BASE64_STANDARD.encode(png)),
         source_signature,
         cached,
     })
+}
+
+fn preview_sized_frame(
+    frame: screen_watch_core::detect::RgbFrame,
+) -> Result<screen_watch_core::detect::RgbFrame, String> {
+    if frame.width <= 1280 && frame.height <= 720 {
+        return Ok(frame);
+    }
+    let image = image::RgbImage::from_raw(frame.width, frame.height, frame.pixels)
+        .ok_or_else(|| "invalid preview dimensions".to_string())?;
+    let resized = image::DynamicImage::ImageRgb8(image)
+        .thumbnail(1280, 720)
+        .to_rgb8();
+    screen_watch_core::detect::RgbFrame::new(resized.width(), resized.height(), resized.into_raw())
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -863,12 +940,61 @@ fn open_evidence_dir_at(
 }
 
 #[tauri::command]
-fn profile_target_thumbnail(
+async fn profile_target_thumbnail(
     profile_number: u32,
     index: usize,
 ) -> Result<ProfileTargetThumbnail, String> {
-    let (data_dir, _) = checked_profile_path(profile_number)?;
-    profile_target_thumbnail_at(data_dir, profile_number, index)
+    run_blocking_command(move || {
+        let (data_dir, _) = checked_profile_path(profile_number)?;
+        profile_target_thumbnail_at(data_dir, profile_number, index)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn profile_target_thumbnails(
+    profile_number: u32,
+    start: usize,
+    count: usize,
+) -> Result<Vec<ProfileTargetThumbnailItem>, String> {
+    run_blocking_command(move || {
+        let (_, path) = checked_profile_path(profile_number)?;
+        profile_target_thumbnails_at(path, start, count)
+    })
+    .await
+}
+
+fn profile_target_thumbnails_at(
+    path: impl AsRef<Path>,
+    start: usize,
+    count: usize,
+) -> Result<Vec<ProfileTargetThumbnailItem>, String> {
+    if count > 32 {
+        return Err("thumbnail batch cannot exceed 32 targets".to_string());
+    }
+    let profile = read_profile_at(path).map_err(|err| err.to_string())?;
+    Ok(profile
+        .targets
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(count)
+        .map(|(index, target)| {
+            let result = profile_target_path(target, index).and_then(encode_profile_thumbnail);
+            match result {
+                Ok(thumbnail) => ProfileTargetThumbnailItem {
+                    index,
+                    thumbnail: Some(thumbnail),
+                    error: None,
+                },
+                Err(error) => ProfileTargetThumbnailItem {
+                    index,
+                    thumbnail: None,
+                    error: Some(error),
+                },
+            }
+        })
+        .collect())
 }
 
 fn profile_target_thumbnail_at(
@@ -878,8 +1004,21 @@ fn profile_target_thumbnail_at(
 ) -> Result<ProfileTargetThumbnail, String> {
     let path = profile_path(data_dir, profile_number);
     let target_path = profile_target_file_to_open(path, index)?;
-    let bytes = std::fs::read(&target_path)
-        .map_err(|err| format!("failed to read profile target image: {err}"))?;
+    encode_profile_thumbnail(target_path)
+}
+
+fn encode_profile_thumbnail(target_path: PathBuf) -> Result<ProfileTargetThumbnail, String> {
+    let frame = screen_watch_core::detect::RgbFrame::from_image_path(&target_path)
+        .map_err(|err| format!("failed to decode profile target image: {err}"))?;
+    let image = image::RgbImage::from_raw(frame.width, frame.height, frame.pixels)
+        .ok_or_else(|| "invalid thumbnail dimensions".to_string())?;
+    let image = image::DynamicImage::ImageRgb8(image)
+        .thumbnail(144, 144)
+        .to_rgb8();
+    let frame =
+        screen_watch_core::detect::RgbFrame::new(image.width(), image.height(), image.into_raw())
+            .map_err(|err| err.to_string())?;
+    let bytes = frame_to_png_bytes(&frame).map_err(|err| err.to_string())?;
     Ok(ProfileTargetThumbnail {
         path: target_path.display().to_string(),
         data_url: format!("data:image/png;base64,{}", BASE64_STANDARD.encode(bytes)),
@@ -898,10 +1037,13 @@ fn build_profile_watch_config(
 #[tauri::command]
 async fn scan_profile_once(
     window: tauri::Window,
+    gate: tauri::State<'_, command_gate::CommandGate>,
     profile_number: u32,
     options: ProfileWatchConfigOptions,
 ) -> Result<OneShotScanResult, String> {
+    let permit = gate.try_enter()?;
     run_blocking_command(move || {
+        let _permit = permit;
         let app = window.app_handle().clone();
         let beep_state = app.state::<AlarmBeepState>();
         let (data_dir, path) = checked_profile_path(profile_number)?;
@@ -1375,7 +1517,13 @@ fn profile_target_file_to_open(
     let target = profile
         .targets
         .get(index)
-        .and_then(Value::as_object)
+        .ok_or_else(|| format!("profile target index {index} is unavailable"))?;
+    profile_target_path(target, index)
+}
+
+fn profile_target_path(target: &Value, index: usize) -> Result<PathBuf, String> {
+    let target = target
+        .as_object()
         .ok_or_else(|| format!("profile target index {index} is unavailable"))?;
     let path = target
         .get("path")
@@ -1637,6 +1785,8 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .manage(Arc::clone(&tray_state))
         .manage(MonitorSessionState::default())
+        .manage(command_gate::CommandGate::default())
+        .manage(command_gate::PreviewGate::default())
         .manage(AlarmBeepState::default())
         .manage(PreviewCacheState::default())
         .manage(DwmPreviewState::default())
@@ -1720,6 +1870,7 @@ pub fn run() {
             open_profile_target_file,
             open_evidence_dir,
             profile_target_thumbnail,
+            profile_target_thumbnails,
             build_profile_watch_config,
             scan_profile_once,
             start_profile_monitoring_session
@@ -1760,6 +1911,20 @@ fn migrate_legacy_data_for_current_exe() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preview_encoding_preserves_source_geometry_and_bounds_bitmap_size() {
+        let frame = screen_watch_core::detect::RgbFrame::new(1920, 1080, vec![50; 1920 * 1080 * 3])
+            .unwrap();
+        let preview = super::capture_preview_from_frame(frame, "source".into(), false).unwrap();
+        assert_eq!((preview.width, preview.height), (1920, 1080));
+        use base64::Engine;
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(preview.data_url.split_once(',').unwrap().1)
+            .unwrap();
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1280, 720));
+    }
+
     #[test]
     fn blocking_commands_run_off_the_caller_thread_and_preserve_errors() {
         let caller = std::thread::current().id();
@@ -2414,7 +2579,8 @@ mod tests {
         let image = data_dir.join("templates").join("target.png");
         fs::create_dir_all(image.parent().unwrap()).unwrap();
         fs::create_dir_all(&profiles).unwrap();
-        fs::write(&image, [0x89, b'P', b'N', b'G']).unwrap();
+        let frame = RgbFrame::new(800, 400, vec![80; 800 * 400 * 3]).unwrap();
+        save_rgb_png(&image, &frame, &[]).unwrap();
         fs::write(
             profiles.join("profile_1.json"),
             serde_json::to_string_pretty(&json!({
@@ -2427,10 +2593,55 @@ mod tests {
         let result = profile_target_thumbnail_at(&data_dir, 1, 0).unwrap();
 
         assert!(result.data_url.starts_with("data:image/png;base64,"));
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(result.data_url.split_once(',').unwrap().1)
+            .unwrap();
+        let decoded = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        assert_eq!((decoded.info().width, decoded.info().height), (144, 72));
         assert_eq!(
             result.path,
             image.canonicalize().unwrap().display().to_string()
         );
+    }
+
+    #[test]
+    fn profile_thumbnail_batches_keep_order_and_isolate_invalid_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile.json");
+        let good = tmp.path().join("good.png");
+        let bad = tmp.path().join("bad.png");
+        save_rgb_png(&good, &RgbFrame::new(2, 1, vec![90; 6]).unwrap(), &[]).unwrap();
+        fs::write(&bad, b"broken image").unwrap();
+        fs::write(
+            &profile,
+            serde_json::to_vec(&json!({"targets":[
+                {"path": good}, {"path": bad}, {"path": good}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let batch = super::profile_target_thumbnails_at(&profile, 0, 3).unwrap();
+        assert_eq!(
+            batch.iter().map(|item| item.index).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert!(batch[0].thumbnail.is_some());
+        assert!(batch[1].thumbnail.is_none());
+        assert!(batch[1].error.is_some());
+        assert!(batch[2].thumbnail.is_some());
+        assert_eq!(
+            super::profile_target_thumbnails_at(&profile, 2, 2)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(super::profile_target_thumbnails_at(&profile, usize::MAX, 2)
+            .unwrap()
+            .is_empty());
+        assert!(super::profile_target_thumbnails_at(&profile, 0, 33).is_err());
     }
 
     #[test]
@@ -3124,6 +3335,7 @@ mod tests {
             matches: vec![scan_match("raw-only")],
             alerted_matches: vec![scan_match(alerted_target_id)],
             alert: None,
+            evidence_error: None,
         }
     }
 

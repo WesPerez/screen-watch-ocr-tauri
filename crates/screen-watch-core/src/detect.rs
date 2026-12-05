@@ -51,6 +51,9 @@ const EXACT_GRAY_MAX_POSITIONS: u64 = 100_000;
 const EXACT_INDEX_MAX_BUCKET_POSITIONS: usize = 250_000;
 const PERFECT_SCORE_THRESHOLD: f32 = 1.0 - 1e-6;
 const MAX_PREPARED_SCALE_BYTES: usize = 32 * 1024 * 1024;
+// Separate from the retained-scale budget: a cache miss must not turn a
+// user-provided scale into a multi-gigabyte temporary allocation.
+const MAX_SCALED_TEMPLATE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum DetectError {
@@ -66,6 +69,12 @@ pub enum DetectError {
     TemplateDecode { path: PathBuf, message: String },
     #[error("cannot create template worker pool: {message}")]
     TemplateWorkerPool { message: String },
+    #[error("template {path} at scale {scale} exceeds the {max_bytes}-byte scaled-template limit")]
+    TemplateScaleTooLarge {
+        path: PathBuf,
+        scale: f64,
+        max_bytes: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,11 +140,24 @@ struct SearchBounds {
     max_y: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default)]
 struct GrayFrame {
     width: u32,
     height: u32,
     pixels: Vec<f32>,
+    // Gray frames are immutable after construction. Keep only fixed-size or
+    // sampled template metadata here; image pyramids retain their own budget.
+    mean_energy: OnceLock<(f32, f32)>,
+    constant: OnceLock<Option<f32>>,
+    exact_anchor: OnceLock<Option<ExactGrayAnchor>>,
+    exact_samples: OnceLock<Vec<(u32, u32, f32)>>,
+    sparse_samples: OnceLock<Option<SparseTemplateSamples>>,
+}
+
+impl PartialEq for GrayFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.pixels == other.pixels
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -471,7 +493,21 @@ impl PreparedDetector {
                     let path = resolve_path(base_dir, path);
                     let template = RgbFrame::from_image_path(&path)?;
                     let template = GrayFrame::from_rgb(&template);
-                    let scales = parse_scales(scales)?
+                    template.prepare_template_data();
+                    let parsed_scales = parse_scales(scales)?;
+                    for &scale in &parsed_scales {
+                        if !is_identity_scale(scale)
+                            && scaled_gray_frame_bytes(&template, scale)
+                                .is_none_or(|bytes| bytes > MAX_SCALED_TEMPLATE_BYTES)
+                        {
+                            return Err(DetectError::TemplateScaleTooLarge {
+                                path: path.clone(),
+                                scale,
+                                max_bytes: MAX_SCALED_TEMPLATE_BYTES,
+                            });
+                        }
+                    }
+                    let scales = parsed_scales
                         .into_iter()
                         .map(|scale| {
                             if is_identity_scale(scale) {
@@ -485,6 +521,7 @@ impl PreparedDetector {
                                 })
                                 .and_then(|bytes| {
                                     let frame = template.resize_by(scale)?;
+                                    frame.prepare_template_data();
                                     prepared_scale_bytes =
                                         prepared_scale_bytes.saturating_add(bytes);
                                     Some(frame)
@@ -800,18 +837,27 @@ fn find_template_scaled_with_cache(
 ) -> Option<TemplateMatch> {
     let mut best: Option<TemplateMatch> = None;
     for scale in scales {
-        if *scale <= 0.0 {
+        if !scaled_template_fits(frame_cache.full(), base_template, *scale) {
             continue;
         }
-        let scaled_template = base_template.resize_by(*scale)?;
+        let owned_template;
+        let scaled_template = if is_identity_scale(*scale) {
+            base_template
+        } else {
+            let Some(frame) = base_template.resize_by(*scale) else {
+                continue;
+            };
+            owned_template = frame;
+            &owned_template
+        };
         if (*scale - 1.0).abs() < f64::EPSILON {
             if let Some(hit) =
-                exact_index.and_then(|index| index.find(frame_cache.full(), &scaled_template))
+                exact_index.and_then(|index| index.find(frame_cache.full(), scaled_template))
             {
                 return Some(hit);
             }
         }
-        let hit = find_template_best_gray_adaptive(frame_cache, &scaled_template, threshold).map(
+        let hit = find_template_best_gray_adaptive(frame_cache, scaled_template, threshold).map(
             |mut hit| {
                 hit.scale = (*scale * 1_000_000.0).round() / 1_000_000.0;
                 hit
@@ -995,12 +1041,18 @@ fn find_prepared_template_scaled_with_cache(
 ) -> Option<TemplateMatch> {
     let mut best: Option<TemplateMatch> = None;
     for prepared in scales {
+        if !scaled_template_fits(frame_cache.full(), base_template, prepared.scale) {
+            continue;
+        }
         let owned_template;
         let scaled_template = match &prepared.frame {
             Some(frame) => frame,
             None if is_identity_scale(prepared.scale) => base_template,
             None => {
-                owned_template = base_template.resize_by(prepared.scale)?;
+                let Some(frame) = base_template.resize_by(prepared.scale) else {
+                    continue;
+                };
+                owned_template = frame;
                 &owned_template
             }
         };
@@ -1028,6 +1080,17 @@ fn find_prepared_template_scaled_with_cache(
         }
     }
     best
+}
+
+fn scaled_template_fits(frame: &GrayFrame, template: &GrayFrame, scale: f64) -> bool {
+    let Some((width, height)) = scaled_dimensions(template.width, template.height, scale) else {
+        return false;
+    };
+    width <= frame.width
+        && height <= frame.height
+        && (is_identity_scale(scale)
+            || scaled_gray_frame_bytes(template, scale)
+                .is_some_and(|bytes| bytes <= MAX_SCALED_TEMPLATE_BYTES))
 }
 
 fn find_template_best_gray_adaptive(
@@ -1182,7 +1245,7 @@ fn find_template_exact_gray_bounded(
         frame,
         template,
         &anchor,
-        &samples,
+        samples,
         SearchBounds {
             left: 0,
             top: 0,
@@ -1220,7 +1283,7 @@ fn find_template_exact_gray_in_region(
         frame,
         template,
         &anchor,
-        &samples,
+        samples,
         SearchBounds {
             left,
             top,
@@ -1275,6 +1338,12 @@ fn find_template_exact_gray_in_bounds(
 }
 
 fn exact_match_anchor(template: &GrayFrame) -> Option<ExactGrayAnchor> {
+    *template
+        .exact_anchor
+        .get_or_init(|| compute_exact_match_anchor(template))
+}
+
+fn compute_exact_match_anchor(template: &GrayFrame) -> Option<ExactGrayAnchor> {
     if template.width == 0 || template.height == 0 || template.pixels.is_empty() {
         return None;
     }
@@ -1314,14 +1383,16 @@ fn exact_match_anchor(template: &GrayFrame) -> Option<ExactGrayAnchor> {
     best.map(|(_, anchor)| anchor)
 }
 
-fn exact_match_samples(template: &GrayFrame) -> Vec<(u32, u32, f32)> {
-    let mut samples = Vec::with_capacity(9);
-    for y in sample_positions(template.height) {
-        for x in sample_positions(template.width) {
-            samples.push((x, y, template.pixel(x, y)));
+fn exact_match_samples(template: &GrayFrame) -> &[(u32, u32, f32)] {
+    template.exact_samples.get_or_init(|| {
+        let mut samples = Vec::with_capacity(25);
+        for y in sample_positions(template.height) {
+            for x in sample_positions(template.width) {
+                samples.push((x, y, template.pixel(x, y)));
+            }
         }
-    }
-    samples
+        samples
+    })
 }
 
 impl ExactGrayIndex {
@@ -1493,7 +1564,7 @@ fn candidate_locs(
     let sparse_samples = if template_flat {
         None
     } else {
-        SparseTemplateSamples::from_template(template)
+        template.sparse_samples()
     };
     let template_stats = if sparse_samples.is_none() {
         template.mean_and_energy()
@@ -1618,7 +1689,24 @@ impl GrayFrame {
             width: frame.width,
             height: frame.height,
             pixels,
+            ..Self::default()
         }
+    }
+
+    fn prepare_template_data(&self) {
+        self.mean_and_energy();
+        self.constant_value();
+        if !self.is_flat() {
+            exact_match_anchor(self);
+            exact_match_samples(self);
+            self.sparse_samples();
+        }
+    }
+
+    fn sparse_samples(&self) -> Option<&SparseTemplateSamples> {
+        self.sparse_samples
+            .get_or_init(|| SparseTemplateSamples::from_template(self))
+            .as_ref()
     }
 
     fn pixel(&self, x: u32, y: u32) -> f32 {
@@ -1630,7 +1718,13 @@ impl GrayFrame {
         let pixel_count = usize::try_from(width)
             .ok()?
             .checked_mul(usize::try_from(height).ok()?)?;
-        let mut pixels = vec![0.0; pixel_count];
+        let bytes = pixel_count.checked_mul(std::mem::size_of::<f32>())?;
+        if bytes > MAX_SCALED_TEMPLATE_BYTES {
+            return None;
+        }
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(pixel_count).ok()?;
+        pixels.resize(pixel_count, 0.0);
         for y in 0..height {
             for x in 0..width {
                 let src_x = ((f64::from(x) / scale).floor() as u32).min(self.width - 1);
@@ -1642,6 +1736,7 @@ impl GrayFrame {
             width,
             height,
             pixels,
+            ..Self::default()
         })
     }
 
@@ -1679,10 +1774,17 @@ impl GrayFrame {
             width,
             height,
             pixels,
+            ..Self::default()
         })
     }
 
     fn mean_and_energy(&self) -> (f32, f32) {
+        *self
+            .mean_energy
+            .get_or_init(|| self.compute_mean_and_energy())
+    }
+
+    fn compute_mean_and_energy(&self) -> (f32, f32) {
         let count = self.pixels.len() as f32;
         if count == 0.0 {
             return (0.0, 0.0);
@@ -1706,12 +1808,13 @@ impl GrayFrame {
     }
 
     fn constant_value(&self) -> Option<f32> {
-        let first = *self.pixels.first()?;
-        if self.pixels.iter().all(|value| *value == first) {
-            Some(first)
-        } else {
-            None
-        }
+        *self.constant.get_or_init(|| {
+            let first = *self.pixels.first()?;
+            self.pixels
+                .iter()
+                .all(|value| *value == first)
+                .then_some(first)
+        })
     }
 }
 
@@ -1980,7 +2083,7 @@ fn find_template_best_gray_in_region_sparse_refine(
     template_stats: (f32, f32),
     integral: Option<&GrayFrameIntegral>,
 ) -> Option<TemplateMatch> {
-    let samples = SparseTemplateSamples::from_template(template)?;
+    let samples = template.sparse_samples()?;
     let mut pool = BinaryHeap::<CandidateLoc>::with_capacity(SPARSE_REFINE_CANDIDATES);
     for y in bounds.top..=bounds.max_y {
         for x in bounds.left..=bounds.max_x {
@@ -2148,6 +2251,102 @@ mod tests {
     }
 
     #[test]
+    fn impossible_scales_do_not_allocate_or_hide_a_later_valid_match() {
+        let template = seeded_textured_template(4, 4, 17);
+        let mut pixels = vec![0; 16 * 12 * 3];
+        paste(&mut pixels, 16, 5, 6, &template);
+        let frame = RgbFrame::new(16, 12, pixels).unwrap();
+        let expected = find_template_scaled(&frame, &template, &[1.0]).unwrap();
+        let actual = find_template_scaled(
+            &frame,
+            &template,
+            &[f64::NAN, f64::INFINITY, 1_000_000.0, 1000.0, 1.0],
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+
+        let gray = super::GrayFrame::from_rgb(&template);
+        // This would otherwise attempt a 4,000,000 x 4,000,000 allocation.
+        assert!(gray.resize_by(1_000_000.0).is_none());
+    }
+
+    #[test]
+    fn prepared_detector_rejects_resource_exhausting_scales_before_scanning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let template = seeded_textured_template(100, 100, 23);
+        write_png(&tmp.path().join("template.png"), &template);
+        let config = WatchConfig::from_json_str(
+            r#"{"targets":[{"kind":"template","name":"oversized","path":"template.png","scales":[1.0,1000.0]}]}"#,
+        )
+        .unwrap();
+        let error = PreparedDetector::from_config(&config, tmp.path()).unwrap_err();
+        assert!(matches!(
+            error,
+            DetectError::TemplateScaleTooLarge {
+                scale: 1000.0,
+                max_bytes: super::MAX_SCALED_TEMPLATE_BYTES,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn prepared_detector_skips_templates_larger_than_source_and_keeps_other_scales() {
+        let tmp = tempfile::tempdir().unwrap();
+        let template = seeded_textured_template(10, 10, 31);
+        write_png(&tmp.path().join("template.png"), &template);
+        let config = WatchConfig::from_json_str(
+            r#"{"targets":[{"kind":"template","name":"target","path":"template.png","threshold":0.99,"scales":[400.0,1.0]}]}"#,
+        )
+        .unwrap();
+        let detector = PreparedDetector::from_config(&config, tmp.path()).unwrap();
+        let super::PreparedTarget::Template { scales, .. } = &detector.targets[0] else {
+            unreachable!();
+        };
+        // The 64 MB scale is outside the retained-scale budget. A scan must
+        // skip it before taking the on-demand allocation path.
+        assert!(scales[0].frame.is_none());
+        let result = detector.run(&template);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].box_xyxy, [0, 0, 10, 10]);
+        assert_eq!(result[0].scale, Some(1.0));
+    }
+
+    #[test]
+    fn template_metadata_cache_preserves_cold_and_warm_detection_results() {
+        for template in [flat_template(8, 8, 81), seeded_textured_template(11, 9, 41)] {
+            let cold = super::GrayFrame::from_rgb(&template);
+            let prepared = cold.clone();
+            prepared.prepare_template_data();
+            assert_eq!(cold, prepared);
+            assert_eq!(prepared.mean_and_energy(), cold.compute_mean_and_energy());
+            assert_eq!(
+                super::exact_match_anchor(&prepared),
+                super::compute_exact_match_anchor(&cold)
+            );
+            assert!(std::ptr::eq(
+                super::exact_match_samples(&prepared),
+                super::exact_match_samples(&prepared)
+            ));
+            for matched in [false, true] {
+                let mut pixels = vec![7; 48 * 40 * 3];
+                if matched {
+                    paste(&mut pixels, 48, 23, 19, &template);
+                }
+                let frame = RgbFrame::new(48, 40, pixels).unwrap();
+                let cache = super::GrayFrameCache::from_rgb(&frame);
+                let expected = super::find_template_best_gray_adaptive(&cache, &cold, Some(0.9));
+                for _ in 0..3 {
+                    assert_eq!(
+                        super::find_template_best_gray_adaptive(&cache, &prepared, Some(0.9)),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pixel_detection_matches_with_tolerance() {
         let frame = RgbFrame::new(3, 3, vec![0; 3 * 3 * 3]).unwrap();
         assert!(detect_pixel(&frame, "black", Some("id"), 1, 1, [0, 0, 0], 0).is_some());
@@ -2275,6 +2474,7 @@ mod tests {
                 10.0, 10.0, 99.0, //
                 10.0, 10.0, 10.0,
             ],
+            ..Default::default()
         };
         let anchor = super::exact_match_anchor(&template).unwrap();
         assert_eq!(
@@ -2296,6 +2496,7 @@ mod tests {
             width: 8,
             height: 6,
             pixels,
+            ..Default::default()
         };
 
         let hit = super::find_template_exact_gray(&frame, &template).unwrap();
@@ -2375,6 +2576,7 @@ mod tests {
             width: 2560,
             height: 1440,
             pixels: Vec::new(),
+            ..Default::default()
         };
         let mut pixels = Vec::new();
         for y in 0..6 {
@@ -2386,6 +2588,7 @@ mod tests {
             width: 6,
             height: 6,
             pixels,
+            ..Default::default()
         };
 
         assert!(super::coarse_plan(&frame, &template).is_none());
@@ -2477,11 +2680,13 @@ mod tests {
                 50.0, 60.0, 70.0, 80.0, //
                 90.0, 100.0, 110.0, 120.0,
             ],
+            ..Default::default()
         };
         let template = super::GrayFrame {
             width: 2,
             height: 2,
             pixels: vec![60.0; 4],
+            ..Default::default()
         };
         let integral = super::GrayFrameIntegral::from_frame(&frame);
 
@@ -2501,11 +2706,13 @@ mod tests {
                 50.0, 60.0, 70.0, 80.0, //
                 90.0, 100.0, 110.0, 120.0,
             ],
+            ..Default::default()
         };
         let template = super::GrayFrame {
             width: 2,
             height: 2,
             pixels: vec![20.0, 30.0, 60.0, 70.0],
+            ..Default::default()
         };
         let stats = template.mean_and_energy();
         let integral = super::GrayFrameIntegral::from_frame(&frame);
@@ -2527,6 +2734,7 @@ mod tests {
                 40.0, 100.0, 160.0, //
                 60.0, 120.0, 180.0,
             ],
+            ..Default::default()
         };
         let mut pixels = vec![0.0; 5 * 5];
         for y in 0..template.height {
@@ -2538,6 +2746,7 @@ mod tests {
             width: 5,
             height: 5,
             pixels,
+            ..Default::default()
         };
         let samples = super::SparseTemplateSamples::from_template(&template).unwrap();
 
@@ -3087,6 +3296,7 @@ mod tests {
             width,
             height,
             pixels: vec![value; width as usize * height as usize],
+            ..Default::default()
         }
     }
 

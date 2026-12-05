@@ -282,27 +282,36 @@ fn prepare_print_frame(frame: Option<RgbFrame>) -> (Option<RgbFrame>, Option<Fra
     };
     let initial_quality = analyze_frame(&frame, 8);
     let print_was_black = initial_quality.mostly_black;
-    let frame = if print_was_black {
-        frame
+    let (frame, was_cropped) = if print_was_black {
+        (frame, false)
     } else {
         crop_black_padding_owned_with_quality(frame, initial_quality)
     };
-    let quality = analyze_frame(&frame, 8);
+    // Cropping changes the pixels and requires fresh quality metrics. For the
+    // common no-crop and black-frame paths, preserve the equivalent first pass.
+    let quality = if was_cropped {
+        analyze_frame(&frame, 8)
+    } else {
+        initial_quality
+    };
     (Some(frame), Some(quality), print_was_black)
 }
 
 #[cfg(test)]
 fn crop_black_padding_owned(frame: RgbFrame, threshold: u8) -> RgbFrame {
     let quality = analyze_frame(&frame, threshold);
-    crop_black_padding_owned_with_quality(frame, quality)
+    crop_black_padding_owned_with_quality(frame, quality).0
 }
 
-fn crop_black_padding_owned_with_quality(frame: RgbFrame, quality: FrameQuality) -> RgbFrame {
+fn crop_black_padding_owned_with_quality(
+    frame: RgbFrame,
+    quality: FrameQuality,
+) -> (RgbFrame, bool) {
     if quality.black_fraction < 0.25 {
-        return frame;
+        return (frame, false);
     }
     let Some((left, top, right, bottom)) = quality.content_bounds else {
-        return frame;
+        return (frame, false);
     };
     let width = frame.width;
     let height = frame.height;
@@ -312,9 +321,12 @@ fn crop_black_padding_owned_with_quality(frame: RgbFrame, quality: FrameQuality)
         && bottom as f64 >= height as f64 * 0.35
         && ((right as f64) < width as f64 * 0.9 || (bottom as f64) < height as f64 * 0.9);
     if !should_crop {
-        return frame;
+        return (frame, false);
     }
-    crop_frame(&frame, left, top, right - left, bottom - top)
+    (
+        crop_frame(&frame, left, top, right - left, bottom - top),
+        true,
+    )
 }
 
 #[cfg(windows)]
@@ -583,9 +595,10 @@ fn capture_window_print_platform(_hwnd: isize) -> Result<Option<RgbFrame>, Captu
 #[cfg(test)]
 mod tests {
     use super::{
-        black_fraction, capture_window_frame, capture_window_frame_with_sources,
+        analyze_frame, black_fraction, capture_window_frame, capture_window_frame_with_sources,
         capture_window_preview, capture_window_print, capture_window_visible, choose_window_frame,
-        crop_black_padding, mostly_black, window_rect, WindowCaptureModeCache,
+        crop_black_padding, crop_black_padding_owned_with_quality, mostly_black,
+        prepare_print_frame, window_rect, FrameQuality, WindowCaptureModeCache,
     };
     use screen_watch_core::detect::RgbFrame;
     use std::{cell::Cell, time::Instant};
@@ -619,6 +632,102 @@ mod tests {
     fn mostly_black_detects_blank_preview_like_python_baseline() {
         assert!(mostly_black(&solid(4, 4, [0, 0, 0])));
         assert!(!mostly_black(&solid(4, 4, [80, 80, 80])));
+    }
+
+    #[test]
+    fn prepared_print_quality_matches_pixels_for_cropped_and_unchanged_frames() {
+        let mut cropped = solid(8, 8, [0, 0, 0]);
+        let mut interior = cropped.clone();
+        let mut sparse = cropped.clone();
+        for y in 0..8 {
+            for x in 0..4 {
+                let offset = ((y * 8 + x) * 3) as usize;
+                cropped.pixels[offset..offset + 3].copy_from_slice(&[80, 80, 80]);
+            }
+        }
+        for y in 2..6 {
+            for x in 2..6 {
+                let offset = ((y * 8 + x) * 3) as usize;
+                interior.pixels[offset..offset + 3].copy_from_slice(&[80, 80, 80]);
+            }
+        }
+        sparse.pixels[..3].copy_from_slice(&[8, 8, 8]);
+        let cases = [
+            (solid(8, 8, [80, 80, 80]), (8, 8), false),
+            (solid(8, 8, [0, 0, 0]), (8, 8), true),
+            (solid(8, 8, [7, 7, 7]), (8, 8), true),
+            (solid(8, 8, [8, 8, 8]), (8, 8), false),
+            (cropped, (4, 8), false),
+            (interior, (8, 8), false),
+            (sparse, (8, 8), true),
+        ];
+        for (frame, expected_shape, expected_black) in cases {
+            let original_shape = (frame.width, frame.height);
+            let original_pixels = frame.pixels.as_ptr();
+            let legacy = prepare_print_frame_twice(frame.clone());
+            let (prepared, quality, was_black) = prepare_print_frame(Some(frame));
+            let prepared = prepared.unwrap();
+            assert_eq!((prepared.width, prepared.height), expected_shape);
+            assert_eq!(was_black, expected_black);
+            assert_eq!(prepared, legacy.0.unwrap());
+            assert_quality_eq(quality.unwrap(), legacy.1.unwrap());
+            assert_quality_eq(quality.unwrap(), analyze_frame(&prepared, 8));
+            assert_eq!(was_black, legacy.2);
+            if expected_shape == original_shape {
+                assert_eq!(prepared.pixels.as_ptr(), original_pixels);
+            }
+        }
+        let missing = prepare_print_frame(None);
+        assert!(missing.0.is_none());
+        assert!(missing.1.is_none());
+        assert!(missing.2);
+    }
+
+    #[test]
+    #[ignore = "bounded synthetic capture quality benchmark; run in release mode"]
+    fn benchmark_print_frame_quality_reuse() {
+        use std::hint::black_box;
+
+        for (width, height) in [(1920, 1080), (3840, 2160)] {
+            let source = solid(width, height, [40, 80, 120]);
+            let mut legacy_ns = 0;
+            let mut optimized_ns = 0;
+            for _ in 0..5 {
+                let frame = source.clone();
+                let started = Instant::now();
+                black_box(prepare_print_frame_twice(black_box(frame)));
+                legacy_ns += started.elapsed().as_nanos();
+                let frame = source.clone();
+                let started = Instant::now();
+                black_box(prepare_print_frame(Some(black_box(frame))));
+                optimized_ns += started.elapsed().as_nanos();
+            }
+            println!(
+                "printFrameQualityBenchmark width={width} height={height} iterations=5 legacyMeanMs={:.3} optimizedMeanMs={:.3}",
+                legacy_ns as f64 / 5_000_000.0,
+                optimized_ns as f64 / 5_000_000.0,
+            );
+        }
+    }
+
+    fn assert_quality_eq(actual: FrameQuality, expected: FrameQuality) {
+        assert_eq!(actual.mostly_black, expected.mostly_black);
+        assert_eq!(actual.black_fraction, expected.black_fraction);
+        assert_eq!(actual.content_bounds, expected.content_bounds);
+    }
+
+    fn prepare_print_frame_twice(
+        frame: RgbFrame,
+    ) -> (Option<RgbFrame>, Option<FrameQuality>, bool) {
+        let initial_quality = analyze_frame(&frame, 8);
+        let was_black = initial_quality.mostly_black;
+        let frame = if was_black {
+            frame
+        } else {
+            crop_black_padding_owned_with_quality(frame, initial_quality).0
+        };
+        let quality = analyze_frame(&frame, 8);
+        (Some(frame), Some(quality), was_black)
     }
 
     #[test]

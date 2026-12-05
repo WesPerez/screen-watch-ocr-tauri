@@ -83,6 +83,7 @@ function checkTauriCommandContract() {
     ["capture_window_preview", "uncached window preview"],
     ["validate_config_text", "standalone config validation"],
     ["record_profile_hits", "standalone hit persistence"],
+    ["profile_target_thumbnail", "single-thumbnail compatibility API"],
   ]);
 
   const unused = registered.filter(

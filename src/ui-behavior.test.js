@@ -13,6 +13,7 @@ import {
   captureLayoutRatios,
   coverRestorePreviewFrames,
   createProfileRefreshQueue,
+  createSingleFlightAction,
   currentWindowGeometry,
   evidenceDirectoryLogText,
   evidenceDirectoryStatusText,
@@ -70,6 +71,25 @@ import {
   windowResolutionStatusText,
   windowResizeTransition,
 } from "./ui-behavior.js";
+
+test("one-shot action rejects duplicate work and reopens after failure", async () => {
+  const states = [];
+  const action = createSingleFlightAction((busy) => states.push(busy));
+  let finish;
+  const pending = action(() => new Promise((resolve) => { finish = resolve; }));
+  await action(() => assert.fail("duplicate work must not start"));
+  finish(7);
+  assert.equal(await pending, 7);
+  await assert.rejects(action(() => { throw new Error("failed scan"); }), /failed scan/);
+  assert.equal(await action(() => 8), 8);
+  assert.deepEqual(states, [true, false, true, false, true, false]);
+});
+
+test("scan status keeps hit count and exposes evidence failures", () => {
+  const text = scanStatusText({ hitCount: 2, regions: [{ evidenceError: "disk full" }], windows: [] });
+  assert.match(text, /2 hits/);
+  assert.match(text, /证据保存失败 1 个来源/);
+});
 
 test("hit-only refresh preserves the gallery only for identical target identities and order", () => {
   const previous = { exists: true, targets: [

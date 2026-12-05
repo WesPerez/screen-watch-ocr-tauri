@@ -1,3 +1,18 @@
+export function createSingleFlightAction(onBusy = () => {}) {
+  let busy = false;
+  return async (operation) => {
+    if (busy) return;
+    busy = true;
+    try {
+      onBusy(true);
+      return await operation();
+    } finally {
+      busy = false;
+      onBusy(false);
+    }
+  };
+}
+
 export function moveTextCursorToEnd(input) {
   if (!input || typeof input.setSelectionRange !== "function") {
     return false;
@@ -240,7 +255,10 @@ export function scanStatusText(scan, options = {}) {
   const hitCount = countFromEitherCase(scan, "hitCount", "hit_count");
   const missing = missingSourceSummary(scan);
   const warning = missing.text ? `，${missing.text}` : "";
-  return `${prefix} - ${hitCount} hits${warning}`;
+  const evidenceErrors = [...(scan?.regions || []), ...(scan?.windows || [])]
+    .filter((result) => result.evidenceError || result.evidence_error).length;
+  const evidenceWarning = evidenceErrors > 0 ? `，证据保存失败 ${evidenceErrors} 个来源（命中已保留）` : "";
+  return `${prefix} - ${hitCount} hits${warning}${evidenceWarning}`;
 }
 
 export function previewStatusText(okCount, totalCount, options = {}) {

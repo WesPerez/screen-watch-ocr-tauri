@@ -466,7 +466,9 @@ impl OcrEngine {
 
         let regions = polygons_to_text_regions(&polygons, image_dims);
         let (sequences, recognition_timings) =
-            self.recognition.run_with_timings(image, &regions)?;
+            run_recognition_batches(&regions, self.config.rec_batch_size, |batch| {
+                self.recognition.run_with_timings(image, batch)
+            })?;
         timings.recognition = recognition_timings;
 
         if sequences.len() != polygons.len() {
@@ -490,6 +492,66 @@ impl OcrEngine {
 
         Ok(OcrRunWithMetrics { results, timings })
     }
+}
+
+// Keep the full-size recognition input tensor bounded by the configured batch
+// size. Detection order is preserved so each sequence still pairs with its
+// original polygon. The injected operation also lets tests verify admission and
+// aggregation without loading a model or allocating an inference tensor.
+fn run_recognition_batches(
+    regions: &[RecTextRegion],
+    batch_size: usize,
+    mut run_batch: impl FnMut(
+        &[RecTextRegion],
+    ) -> Result<(Vec<DecodedSequence>, StageTimings), OcrError>,
+) -> Result<(Vec<DecodedSequence>, StageTimings), OcrError> {
+    if batch_size == 0 {
+        return Err(OcrError::InvalidConfiguration {
+            message: "rec_batch_size must be greater than zero".to_string(),
+        });
+    }
+    let mut sequences = Vec::with_capacity(regions.len());
+    let mut timings = StageTimings::zero();
+    for (batch_index, batch) in regions.chunks(batch_size).enumerate() {
+        let offset = batch_index * batch_size;
+        let (batch_sequences, batch_timings) = run_batch(batch).map_err(|error| match error {
+            OcrError::RecognitionPreprocess {
+                source: RecPreProcessorError::ZeroArea { index },
+            } => OcrError::RecognitionPreprocess {
+                source: RecPreProcessorError::ZeroArea {
+                    index: offset + index,
+                },
+            },
+            OcrError::RecognitionPreprocess {
+                source:
+                    RecPreProcessorError::RegionOutOfBounds {
+                        index,
+                        image_dims,
+                        region,
+                    },
+            } => OcrError::RecognitionPreprocess {
+                source: RecPreProcessorError::RegionOutOfBounds {
+                    index: offset + index,
+                    image_dims,
+                    region,
+                },
+            },
+            error => error,
+        })?;
+        if batch_sequences.len() != batch.len() {
+            return Err(OcrError::PipelineMismatch {
+                detection_regions: batch.len(),
+                recognition_results: batch_sequences.len(),
+            });
+        }
+        sequences.extend(batch_sequences);
+        timings.preprocess = timings.preprocess.saturating_add(batch_timings.preprocess);
+        timings.inference = timings.inference.saturating_add(batch_timings.inference);
+        timings.postprocess = timings
+            .postprocess
+            .saturating_add(batch_timings.postprocess);
+    }
+    Ok((sequences, timings))
 }
 
 /// Builder for constructing [`OcrEngine`] instances.
@@ -788,6 +850,191 @@ mod tests {
     use std::env;
     use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn recognition_batches_bound_work_and_preserve_order_scores_and_timings() {
+        let regions = (0..19)
+            .map(|x| RecTextRegion {
+                x,
+                y: 0,
+                width: 1,
+                height: 1,
+            })
+            .collect::<Vec<_>>();
+        for batch_size in [1, 4, 8, 19, 32] {
+            let mut observed = Vec::new();
+            let (sequences, timings) = run_recognition_batches(&regions, batch_size, |batch| {
+                observed.push(batch.len());
+                let sequences = batch
+                    .iter()
+                    .map(|region| DecodedSequence {
+                        text: region.x.to_string(),
+                        token_indices: vec![region.x as usize],
+                        confidence: region.x as f32 / 20.0,
+                        fallback_count: region.x as usize,
+                    })
+                    .collect();
+                Ok((
+                    sequences,
+                    StageTimings {
+                        preprocess: Duration::from_micros(batch.len() as u64),
+                        inference: Duration::from_micros(batch.len() as u64 * 2),
+                        postprocess: Duration::from_micros(batch.len() as u64 * 3),
+                    },
+                ))
+            })
+            .unwrap();
+            assert!(observed.iter().all(|size| *size <= batch_size));
+            assert_eq!(observed.iter().sum::<usize>(), regions.len());
+            if batch_size == 8 {
+                assert_eq!(observed, [8, 8, 3]);
+            }
+            for (index, sequence) in sequences.iter().enumerate() {
+                assert_eq!(sequence.text, index.to_string());
+                assert_eq!(sequence.token_indices, [index]);
+                assert_eq!(sequence.confidence, index as f32 / 20.0);
+                assert_eq!(sequence.fallback_count, index);
+            }
+            assert_eq!(timings.preprocess, Duration::from_micros(19));
+            assert_eq!(timings.inference, Duration::from_micros(38));
+            assert_eq!(timings.postprocess, Duration::from_micros(57));
+        }
+    }
+
+    #[test]
+    fn recognition_batches_empty_input_does_not_invoke_inference() {
+        let (sequences, timings) =
+            run_recognition_batches(&[], 8, |_| panic!("empty input must not run a batch"))
+                .unwrap();
+        assert!(sequences.is_empty());
+        assert_eq!(timings.preprocess, Duration::ZERO);
+        assert_eq!(timings.inference, Duration::ZERO);
+        assert_eq!(timings.postprocess, Duration::ZERO);
+        assert!(matches!(
+            run_recognition_batches(&[], 0, |_| panic!("invalid batch must not run")),
+            Err(OcrError::InvalidConfiguration { .. })
+        ));
+    }
+
+    #[test]
+    fn recognition_batches_reject_mismatch_before_pairing_polygons() {
+        let regions = vec![
+            RecTextRegion {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            };
+            19
+        ];
+        let mut calls = 0;
+        let error = run_recognition_batches(&regions, 8, |_| {
+            calls += 1;
+            Ok((Vec::new(), StageTimings::zero()))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(matches!(
+            error,
+            OcrError::PipelineMismatch {
+                detection_regions: 8,
+                recognition_results: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn recognition_batches_report_original_region_index_and_stop_after_error() {
+        let regions = vec![
+            RecTextRegion {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            };
+            19
+        ];
+        for out_of_bounds in [false, true] {
+            let mut calls = 0;
+            let error = run_recognition_batches(&regions, 8, |batch| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(OcrError::RecognitionPreprocess {
+                        source: if out_of_bounds {
+                            RecPreProcessorError::RegionOutOfBounds {
+                                index: 2,
+                                image_dims: (1, 1),
+                                region: batch[2],
+                            }
+                        } else {
+                            RecPreProcessorError::ZeroArea { index: 2 }
+                        },
+                    });
+                }
+                Ok((
+                    batch
+                        .iter()
+                        .map(|_| DecodedSequence {
+                            text: String::new(),
+                            token_indices: Vec::new(),
+                            confidence: 1.0,
+                            fallback_count: 0,
+                        })
+                        .collect(),
+                    StageTimings::zero(),
+                ))
+            })
+            .unwrap_err();
+            assert_eq!(calls, 2);
+            match error {
+                OcrError::RecognitionPreprocess {
+                    source:
+                        RecPreProcessorError::ZeroArea { index }
+                        | RecPreProcessorError::RegionOutOfBounds { index, .. },
+                } => assert_eq!(index, 10),
+                error => panic!("unexpected error: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires external OCR models and PURE_ONNX_OCR_BATCH_IMAGE containing more than 8 text regions"]
+    fn recognition_batches_real_model_equivalence() {
+        let (det, rec, dict) = existing_model_paths().expect("external OCR models required");
+        let image_path = env::var("PURE_ONNX_OCR_BATCH_IMAGE")
+            .expect("PURE_ONNX_OCR_BATCH_IMAGE must name the multi-line OCR fixture");
+        let image = image::open(image_path).expect("OCR batch fixture should load");
+        let mut engine = OcrEngineBuilder::new()
+            .det_model_path(det)
+            .rec_model_path(rec)
+            .dictionary_path(dict)
+            .rec_batch_size(usize::MAX)
+            .build()
+            .expect("external OCR engine should initialize");
+        let baseline = engine.run_from_image(&image).unwrap();
+        assert!(
+            baseline.len() > 8,
+            "fixture must exercise multiple default batches"
+        );
+        for batch_size in [1, 8] {
+            engine.config.rec_batch_size = batch_size;
+            let actual = engine.run_from_image(&image).unwrap();
+            assert_eq!(actual.len(), baseline.len());
+            for (index, (actual, baseline)) in actual.iter().zip(&baseline).enumerate() {
+                assert_eq!(
+                    actual.text, baseline.text,
+                    "batch {batch_size}, region {index}"
+                );
+                assert_eq!(actual.bounding_box, baseline.bounding_box);
+                assert!(
+                    (actual.confidence - baseline.confidence).abs() <= 1e-4,
+                    "batch {batch_size}, region {index}: confidence {} versus {}",
+                    actual.confidence,
+                    baseline.confidence
+                );
+            }
+        }
+    }
 
     fn locate_ppocrv5_asset(file_name: &str) -> Option<PathBuf> {
         let mut bases: Vec<PathBuf> = Vec::new();

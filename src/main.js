@@ -12,6 +12,7 @@ import {
   clearRestorePreviewFrames,
   coverRestorePreviewFrames,
   createProfileRefreshQueue,
+  createSingleFlightAction,
   evidenceDirectoryLogText,
   evidenceDirectoryStatusText,
   fitFixedMenuInViewport,
@@ -58,6 +59,12 @@ import {
 import "./styles.css";
 
 const MONITOR_SESSION_EVENT = "screen-watch://monitor-session";
+const runOneShot = createSingleFlightAction((busy) => {
+  for (const id of ["scan-once", "profile-scan-once"]) {
+    const button = document.getElementById(id);
+    if (button) button.disabled = busy;
+  }
+});
 const SOURCE_PREVIEW_SYNC_MS = 1000;
 const SOURCE_PREVIEW_BUSY_RETRY_MS = 250;
 const LAYOUT_STORAGE_KEY = "screen-watch-ocr-tauri:workbench-layout:v1";
@@ -73,6 +80,7 @@ let currentWindows = [];
 let currentDataDir = "";
 let currentProfile = null;
 let renderedProfileNumber = null;
+let thumbnailLoadGeneration = 0;
 let legacyMaxAlerts = null;
 let selectedMonitorIndexes = new Set();
 let selectedWindowHandles = new Set();
@@ -1709,6 +1717,10 @@ async function restartProfileMonitoring(reason = "配置已保存") {
 }
 
 async function scanOnce() {
+  return runOneShot(scanOnceImpl);
+}
+
+async function scanOnceImpl() {
   const status = document.querySelector("#status");
   const result = document.querySelector("#scan-result");
   status.textContent = "扫描中...";
@@ -2068,32 +2080,33 @@ function refreshTargetListScrollbar() {
   requestAnimationFrame(() => updateAutohideScrollbar(targetList));
 }
 
-function loadProfileTargetThumbnails(profileNumber, targetCount) {
-  for (let index = 0; index < targetCount; index += 1) {
-    loadProfileTargetThumbnail(profileNumber, index);
-  }
-}
-
-async function loadProfileTargetThumbnail(profileNumber, index) {
-  const image = document.querySelector(
-    `img[data-profile-target-index="${index}"]`,
-  );
-  if (!image) {
-    return;
-  }
-  try {
-    const thumbnail = await invoke("profile_target_thumbnail", {
-      profileNumber,
-      index,
-    });
-    if (selectedProfileNumber() !== profileNumber) {
-      return;
+async function loadProfileTargetThumbnails(profileNumber, targetCount) {
+  const generation = ++thumbnailLoadGeneration;
+  const images = Array.from(document.querySelectorAll("img[data-profile-target-index]"));
+  const isCurrent = () => generation === thumbnailLoadGeneration && selectedProfileNumber() === profileNumber;
+  for (let start = 0; start < targetCount && isCurrent(); start += 32) {
+    try {
+      const results = await invoke("profile_target_thumbnails", {
+        profileNumber,
+        start,
+        count: Math.min(32, targetCount - start),
+      });
+      if (!isCurrent()) return;
+      for (const result of results) {
+        const image = images[result.index];
+        if (!image?.isConnected) continue;
+        if (result.thumbnail) {
+          image.src = result.thumbnail.dataUrl;
+          image.title = result.thumbnail.path;
+          image.closest(".target-thumb")?.classList.add("has-image");
+        } else {
+          image.removeAttribute("src");
+        }
+      }
+    } catch (_error) {
+      if (!isCurrent()) return;
+      for (const image of images.slice(start, start + 32)) image.removeAttribute("src");
     }
-    image.src = thumbnail.dataUrl;
-    image.title = thumbnail.path;
-    image.closest(".target-thumb")?.classList.add("has-image");
-  } catch (_error) {
-    image.removeAttribute("src");
   }
 }
 
@@ -2610,6 +2623,10 @@ async function captureProfileTarget() {
 }
 
 async function scanProfileOnce() {
+  return runOneShot(scanProfileOnceImpl);
+}
+
+async function scanProfileOnceImpl() {
   const status = document.querySelector("#status");
   const result = document.querySelector("#scan-result");
   status.textContent = "Profile 扫描中...";
