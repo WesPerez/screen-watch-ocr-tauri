@@ -215,10 +215,9 @@ OCR 模型为外部测试数据，未提交或打包。测试使用
 检测模型为 `detection/v5/det.onnx`，识别模型/字典分别取 `languages/english` 与
 `languages/chinese`。下载后字典命名为 `ppocrv5_dict.txt`。
 
-打包时如果已有程序正在使用默认交付文件，可指定独立目录：
+日常打包固定使用 `release-single/ScreenWatchOCRTauri.exe`。打包脚本会先从托盘退出此工作区的运行实例，再原位更新交付文件：
 
 ```powershell
-$env:SCREENWATCH_DELIVERY_DIR = "release-single/performance-20260928"
 npm run tauri:build:lite
 ```
 

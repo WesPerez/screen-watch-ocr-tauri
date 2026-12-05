@@ -37,12 +37,14 @@ remembered windows, template capture, app-window enumeration, and DWM thumbnails
 
 ## Packaged Smoke
 
-Build first, verify the retained single-file delivery, then run:
+Build first to exit any running copy from this checkout and replace the fixed
+`release-single\ScreenWatchOCRTauri.exe` in place. Then verify and smoke-test
+the same executable:
 
 ```powershell
 npm run tauri:build:lite
 npm run verify -- -SkipRelease -RequireDeliveryArtifact
-npm run packaged:smoke
+npm run packaged:smoke -- -ExePath release-single/ScreenWatchOCRTauri.exe
 ```
 
 Expected coverage:

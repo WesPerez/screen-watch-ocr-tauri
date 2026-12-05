@@ -60,19 +60,16 @@ single-instance wake, placement persistence, and two process restart cycles.
 WebView smoke output stays under ignored `target` paths and does not modify
 tracked documentation.
 
-The selected delivery directory contains `ScreenWatchOCRTauri.exe` and its
+The fixed `release-single` delivery directory contains `ScreenWatchOCRTauri.exe` and its
 `ScreenWatchOCRTauri.build-info.json` sidecar. Its hash must match the current
 lite target release and the sidecar. The optional `ScreenWatchOCRTauri-lite-setup.exe`
-installer is allowed; other top-level files are rejected. Versioned subdirectories
-are separate deliveries and are not inspected by this gate. Set
-`SCREENWATCH_DELIVERY_DIR` for both the build and verification when the default
-executable is still running.
+installer is allowed. The build exits a running copy from this checkout before
+replacing the executable in place. Use the fixed directory for every delivery.
 
 ## Current Deliverable
 
-See [the current performance audit](PERFORMANCE_AUDIT_20260928.md) for the
-delivery paths, hashes and measured results. The existing running application
-can remain in the default directory while a new release is verified separately.
+See [the performance audit](PERFORMANCE_AUDIT_20260928.md) for historical
+measurements. The current delivery is `release-single/ScreenWatchOCRTauri.exe`.
 
 ## Remaining Manual Boundaries
 

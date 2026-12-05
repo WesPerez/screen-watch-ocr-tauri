@@ -1,16 +1,19 @@
 param(
     [string]$ExePath = "",
-    [int]$StartupWaitSeconds = 18
+    [int]$StartupWaitSeconds = 18,
+    [switch]$ExitRunningBuild
 )
 
 $ErrorActionPreference = "Stop"
 
 $ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRootPath = (Resolve-Path (Join-Path $ScriptRoot "..")).Path
-if (-not $ExePath) {
-    $ExePath = Join-Path $ProjectRootPath "target\release\screen-watch-ocr-tauri.exe"
+if (-not $ExitRunningBuild) {
+    if (-not $ExePath) {
+        $ExePath = Join-Path $ProjectRootPath "target\release\screen-watch-ocr-tauri.exe"
+    }
+    $ExePath = (Resolve-Path $ExePath).Path
 }
-$ExePath = (Resolve-Path $ExePath).Path
 
 if (-not ([System.Management.Automation.PSTypeName]"ScreenWatchTrayMenuSmokeNative").Type) {
     Add-Type @"
@@ -403,6 +406,35 @@ function Invoke-MenuCommand {
     ) | Out-Null
     Start-Sleep -Milliseconds 100
     return "WM_COMMAND:$itemId"
+}
+
+if ($ExitRunningBuild) {
+    $buildPaths = @(
+        (Join-Path $ProjectRootPath "release-single\ScreenWatchOCRTauri.exe")
+        (Join-Path $ProjectRootPath "target\release\screen-watch-ocr-tauri.exe")
+    )
+    $running = Get-Process -Name ScreenWatchOCRTauri,screen-watch-ocr-tauri -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -in $buildPaths }
+    foreach ($instance in $running) {
+        if ($instance.HasExited) { continue }
+        try {
+            $trayRect = Get-TauriTrayRect $instance
+            Open-TauriTrayMenu $trayRect
+            if (-not $instance.HasExited) {
+                $menu = Assert-TauriMenuWindow $instance "Exit Tauri before build"
+                Invoke-LastMenuItem $trayRect $menu | Out-Null
+                if (-not $instance.WaitForExit(15000)) {
+                    throw "timed out waiting for the process to exit"
+                }
+            }
+        } catch {
+            if (-not $instance.HasExited) {
+                throw "Could not close '$($instance.Path)' before packaging. Use Exit Tauri in its tray menu and rerun. $($_.Exception.Message)"
+            }
+        }
+        Write-Host "Closed running build (PID $($instance.Id)) before packaging."
+    }
+    return
 }
 
 $smokeId = ([guid]::NewGuid().ToString("N")).Substring(0, 8)

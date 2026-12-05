@@ -21,6 +21,16 @@ const args = ["tauri", "build"];
 if (flavor === "full") {
   args.push("--features", "ocr");
 }
+if (process.platform === "win32") {
+  const close = spawnSync("powershell.exe", [
+    "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
+    "-File", join("scripts", "tray-menu-smoke.ps1"),
+    "-ExitRunningBuild",
+  ], { stdio: "inherit" });
+  if (close.error) throw close.error;
+  if (close.status !== 0) process.exit(close.status ?? 1);
+}
 const buildStartedMs = Date.now();
 const result = spawnSync("npx", args, {
   stdio: "inherit",
@@ -67,7 +77,7 @@ if (result.status === 0) {
   );
 
   if (flavor === "lite") {
-    const deliveryDir = process.env.SCREENWATCH_DELIVERY_DIR || "release-single";
+    const deliveryDir = "release-single";
     const deliveryPath = join(deliveryDir, "ScreenWatchOCRTauri.exe");
     mkdirSync(deliveryDir, { recursive: true });
     copyFileSync(exePath, deliveryPath);

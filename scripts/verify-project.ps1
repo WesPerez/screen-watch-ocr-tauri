@@ -19,12 +19,7 @@ $ErrorActionPreference = "Stop"
 $ScriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRootPath = (Resolve-Path (Join-Path $ScriptRoot "..")).Path
 $TauriExe = Join-Path $ProjectRootPath "target\release\screen-watch-ocr-tauri.exe"
-$deliveryDirectory = if ($env:SCREENWATCH_DELIVERY_DIR) { $env:SCREENWATCH_DELIVERY_DIR } else { "release-single" }
-$ReleaseSingleDir = if ([IO.Path]::IsPathRooted($deliveryDirectory)) {
-    [IO.Path]::GetFullPath($deliveryDirectory)
-} else {
-    [IO.Path]::GetFullPath((Join-Path $ProjectRootPath $deliveryDirectory))
-}
+$ReleaseSingleDir = Join-Path $ProjectRootPath "release-single"
 $ReleaseSingleExe = Join-Path $ReleaseSingleDir "ScreenWatchOCRTauri.exe"
 $expectedDeliveryExe = ""
 
@@ -266,7 +261,6 @@ function Assert-DeliveryArtifact {
         return $null
     }
 
-    # Versioned delivery subdirectories can coexist with an executable still in use.
     $allowedFiles = @("ScreenWatchOCRTauri.exe", "ScreenWatchOCRTauri.build-info.json", "ScreenWatchOCRTauri-lite-setup.exe")
     $unexpectedFiles = @(Get-ChildItem -LiteralPath $DeliveryDir -Force -File | Where-Object { $_.Name -notin $allowedFiles })
     $deliveryItem = if (Test-Path -LiteralPath $DeliveryExe) { Get-Item -LiteralPath $DeliveryExe } else { $null }

@@ -108,14 +108,12 @@ Lite application and NSIS installer:
 npm run tauri:build:lite
 ```
 
-This also refreshes the delivery executable at
-`release-single\ScreenWatchOCRTauri.exe` and its SHA-256 build-info sidecar.
-If that executable is running, choose a separate delivery directory for both
-the build and its verification:
+The build exits any running application from this checkout through its tray
+menu before compiling. It then replaces the fixed delivery executable at
+`release-single\ScreenWatchOCRTauri.exe` and its SHA-256 build-info sidecar in
+place. Use this same directory for every Lite delivery.
 
 ```powershell
-$env:SCREENWATCH_DELIVERY_DIR = "release-single/performance-20260928"
-npm run tauri:build:lite
 npm run verify -- -SkipRelease -RequireDeliveryArtifact
 ```
 
@@ -142,12 +140,6 @@ The retained single-file delivery artifact is:
 
 ```text
 release-single\ScreenWatchOCRTauri.exe
-```
-
-After packaging, require it to match the current lite release:
-
-```powershell
-npm run verify -- -SkipRelease -RequireDeliveryArtifact
 ```
 
 The lite build keeps OCR models external and does not compile the OCR inference
