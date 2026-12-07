@@ -186,7 +186,21 @@ fn is_supported_image_path(path: &std::path::Path) -> bool {
 }
 
 pub(crate) fn dib_to_rgb_frame(dib: &[u8]) -> Result<RgbFrame, ClipboardImportError> {
-    let decoder = image::codecs::bmp::BmpDecoder::new_without_file_header(Cursor::new(dib))
+    let offset = dib_pixel_offset(dib)?;
+    let file_size = dib
+        .len()
+        .checked_add(14)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| ClipboardImportError::Decode("DIB is too large".into()))?;
+    // image 0.25.10's headerless V4/V5 BI_BITFIELDS path skips another 12 bytes
+    // after the embedded masks. A BMP header makes the actual pixel start explicit.
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&((offset + 14) as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    let decoder = image::codecs::bmp::BmpDecoder::new(Cursor::new(bmp))
         .map_err(|err| ClipboardImportError::Decode(err.to_string()))?;
     let image = image::DynamicImage::from_decoder(decoder)
         .map_err(|err| ClipboardImportError::Decode(err.to_string()))?
@@ -195,10 +209,113 @@ pub(crate) fn dib_to_rgb_frame(dib: &[u8]) -> Result<RgbFrame, ClipboardImportEr
         .map_err(ClipboardImportError::Decode)
 }
 
+fn dib_pixel_offset(dib: &[u8]) -> Result<usize, ClipboardImportError> {
+    let invalid = || ClipboardImportError::Decode("invalid or truncated DIB header/palette".into());
+    let header = dib.get(..4).ok_or_else(invalid)?;
+    let header = u32::from_le_bytes(header.try_into().unwrap()) as usize;
+    if !matches!(header, 12 | 40 | 52 | 56 | 108 | 124) || dib.len() < header {
+        return Err(invalid());
+    }
+    let (bits_at, palette_entry) = if header == 12 { (10, 3) } else { (14, 4) };
+    let bits = u16::from_le_bytes(dib[bits_at..bits_at + 2].try_into().unwrap());
+    let u32_at = |pos| u32::from_le_bytes(dib[pos..pos + 4].try_into().unwrap());
+    let colors = if header == 12 { 0 } else { u32_at(32) as usize };
+    let colors = if colors == 0 && bits <= 8 {
+        1usize << bits
+    } else {
+        colors
+    };
+    // BITMAPINFOHEADER stores masks after the header; V2/V3/V4/V5 embed them.
+    let masks = if header == 40 && u32_at(16) == 3 {
+        12
+    } else {
+        0
+    };
+    let offset = colors
+        .checked_mul(palette_entry)
+        .and_then(|n| n.checked_add(header + masks))
+        .ok_or_else(invalid)?;
+    if offset >= dib.len() {
+        return Err(invalid());
+    }
+    Ok(offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{dib_to_rgb_frame, is_supported_image_path};
     use std::path::Path;
+
+    #[test]
+    fn dib_v4_v5_preserve_pixels_without_horizontal_wrap() {
+        // Unique odd-width pixels expose both a three-pixel shift and row wrap.
+        let rgba = image::RgbaImage::from_fn(19, 21, |x, y| {
+            image::Rgba([(x * 11) as u8, (y * 9) as u8, ((x + y) * 5) as u8, 255])
+        });
+        let expected = image::DynamicImage::ImageRgba8(rgba.clone())
+            .to_rgb8()
+            .into_raw();
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        rgba.write_to(&mut encoded, image::ImageFormat::Bmp)
+            .unwrap();
+        let v4 = encoded.into_inner()[14..].to_vec();
+        let mut v5 = v4.clone();
+        v5.splice(108..108, [0; 16]);
+        v5[..4].copy_from_slice(&124u32.to_le_bytes());
+        for dib in [v4, v5] {
+            // Clipboard allocations can include padding after the pixel array.
+            let mut padded = dib.clone();
+            padded.extend_from_slice(&[0; 12]);
+            for data in [padded, dib] {
+                let frame = dib_to_rgb_frame(&data).unwrap();
+                assert_eq!((frame.width, frame.height), (19, 21));
+                assert_eq!(frame.pixels, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn dib_rejects_truncated_header_palette_and_pixels() {
+        for bytes in [vec![], vec![0; 3], 124u32.to_le_bytes().to_vec()] {
+            assert!(dib_to_rgb_frame(&bytes).is_err());
+        }
+        let mut dib = vec![0; 40];
+        dib[..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        assert!(dib_to_rgb_frame(&dib).is_err());
+        dib.extend_from_slice(&[0; 4]);
+        dib[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(dib_to_rgb_frame(&dib).is_err());
+    }
+
+    #[test]
+    fn dib_keeps_info_external_masks_and_core_palette_offsets() {
+        let mut info = vec![0; 40];
+        info[..4].copy_from_slice(&40u32.to_le_bytes());
+        info[4..8].copy_from_slice(&1i32.to_le_bytes());
+        info[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        info[12..14].copy_from_slice(&1u16.to_le_bytes());
+        info[14..16].copy_from_slice(&32u16.to_le_bytes());
+        info[16..20].copy_from_slice(&3u32.to_le_bytes());
+        for mask in [0x00ff0000u32, 0x0000ff00, 0x000000ff] {
+            info.extend_from_slice(&mask.to_le_bytes());
+        }
+        info.extend_from_slice(&[30, 20, 10, 255]);
+        assert_eq!(dib_to_rgb_frame(&info).unwrap().pixels, [10, 20, 30]);
+
+        let mut core = vec![0; 12];
+        core[..4].copy_from_slice(&12u32.to_le_bytes());
+        core[4..6].copy_from_slice(&1u16.to_le_bytes());
+        core[6..8].copy_from_slice(&1u16.to_le_bytes());
+        core[8..10].copy_from_slice(&1u16.to_le_bytes());
+        core[10..12].copy_from_slice(&1u16.to_le_bytes());
+        core.extend_from_slice(&[30, 20, 10, 60, 50, 40]);
+        core.extend_from_slice(&[0x80, 0, 0, 0]);
+        assert_eq!(dib_to_rgb_frame(&core).unwrap().pixels, [40, 50, 60]);
+    }
 
     #[test]
     fn supported_image_path_matches_python_clipboard_extensions() {
